@@ -1203,6 +1203,22 @@ class Game {
   /* ---- spectators ---------------------------------------------------- */
 
   /**
+   * The board after the whistle: every role is public, and the recap rides
+   * along. Used by the browser-hosted build, which broadcasts a single board
+   * to everybody and so cannot reveal roles per seat.
+   */
+  aftermathView() {
+    const view = this.buildView(null, {
+      revealAll: true,
+      spectator: { id: null, name: 'Table', alive: false },
+    });
+    view.aftermath = true;
+    view.you = null;
+    view.spectator = false;
+    return view;
+  }
+
+  /**
    * A spectator is somebody watching a game they are not playing in. They get
    * the public board only: no roles, no night picks, no hidden chat. The dead
    * are handled separately — they are still seated, and they already earned
@@ -1361,12 +1377,13 @@ class Game {
       // Spectators are strangers to the table: they get the public board only,
       // so a stream or a friend watching cannot leak a role into a voice call.
       const revealRole =
-        !spectator &&
-        (over ||
-          !p.alive ||
-          (me && me.id === p.id) ||
-          (me && me.role === 'werewolf' && p.role === 'werewolf') ||
-          (me && !me.alive));
+        options.revealAll ||
+        (!spectator &&
+          (over ||
+            !p.alive ||
+            (me && me.id === p.id) ||
+            (me && me.role === 'werewolf' && p.role === 'werewolf') ||
+            (me && !me.alive)));
 
       return {
         id: p.id,

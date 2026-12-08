@@ -100,7 +100,12 @@ function buildIndex() {
     // Static hosts do not serve socket.io; load the local runtime instead.
     .replace(
       /<script src="\/socket\.io\/socket\.io\.js"><\/script>/,
-      '<script src="client/delusion-engine.js"></script>\n    <script src="client/runtime.js"></script>'
+      [
+        '<script src="client/supabase.js"></script>',
+        '<script src="client/delusion-engine.js"></script>',
+        '<script src="client/runtime.js"></script>',
+        '<script src="client/online.js"></script>',
+      ].join('\n    ')
     )
     .replace(
       /<script src="\/app\.js"><\/script>/,
@@ -126,15 +131,14 @@ function buildApp() {
   // engine locally in a worker. One flag decides everything downstream.
   app = app.replace(
     "  const socket = io();",
-    `  // This build always runs the engine locally: there is no server to talk to.
+    `  // The static build picks its own transport: online play over Supabase
+  // Realtime by default, solo (engine in a worker) when there is no table or
+  // ?mode=local is set. See client/entry.js.
   const STATIC_BUILD = true;
-  const LOCAL_MODE = true;
-  const socket = (() => {
-    if (LOCAL_MODE) {
-      return window.createDelusionLocalSocket();
-    }
-    // eslint-disable-next-line no-undef
-    return io();
+  let socket = (() => {
+    const chosen = window.createDelusionSocket({ local: false });
+    window.__delusionMode = chosen.mode;
+    return chosen.socket;
   })();`
   );
 
@@ -145,7 +149,7 @@ function buildApp() {
   app = app.replace(
     "  socket.on('connect', () => {",
     `  socket.on('connect', () => {
-    if (LOCAL_MODE) {
+    if (window.__delusionMode === 'local') {
       socket.emit('hello', {}, (res) => {
         if (res && res.ok && res.session) {
           S.session = { ...res.session };
@@ -188,6 +192,11 @@ function main() {
   write('favicon.svg', read('public/favicon.svg'));
   write('client/runtime.js', read('client/runtime.js'));
   write('client/entry.js', read('client/entry.js'));
+  write('client/online.js', read('client/online.js'));
+  write(
+    'client/supabase.js',
+    fs.readFileSync(path.join(ROOT, 'node_modules/@supabase/supabase-js/dist/umd/supabase.js'), 'utf8')
+  );
   write('client/delusion-engine.js', buildEngineBundle());
 
   // Helpers that make a project-page deployment behave like a site root.

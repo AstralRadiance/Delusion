@@ -16,6 +16,9 @@ const assert = require('assert');
 const DIST = path.join(__dirname, '..', 'dist');
 const ORIGIN = 'https://astralradiance.github.io/Delusion/';
 const FAST = ORIGIN + '?speed=10';
+// Solo play is opt-in now that the static build can host a real table.
+// `?mode=local` runs the engine in the page with no network at all.
+const SOLO = ORIGIN + '?speed=10&mode=local';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -30,7 +33,7 @@ function serve(url) {
   return { ok: true, status: 200, body: fs.readFileSync(file, 'utf8') };
 }
 
-async function openPage(label) {
+async function openPage(label, url = FAST) {
   const virtualConsole = new VirtualConsole();
   virtualConsole.on('jsdomError', (error) => console.error(`[${label}] jsdom:`, error.message));
   virtualConsole.on('error', (...args) => console.error(`[${label}] page error:`, ...args));
@@ -39,7 +42,7 @@ async function openPage(label) {
   assert.ok(page.ok, 'index.html exists');
 
   const dom = new JSDOM(page.body, {
-    url: FAST,
+    url,
     runScripts: 'outside-only',
     pretendToBeVisual: true,
     virtualConsole,
@@ -109,10 +112,12 @@ function type(page, sel, value) {
     console.log('✓ dist/ is a self-contained static build');
 
     /* ---- boot the page with no server ---- */
-    const page = await openPage('solo');
+    const page = await openPage('solo', SOLO);
     await until(() => page.doc.querySelector('.quickplay'), 'home page renders');
     assert.match(text(page), /Play solo against bots/);
     await until(() => /local/.test(text(page)) || page.doc.querySelector('#liveStatsText'), 'stats wired');
+    assert.match(serve(ORIGIN + 'client/online.js').body, /createDelusionOnlineSocket/, 'the online transport shipped');
+    assert.match(serve(ORIGIN + 'client/supabase.js').body, /createClient/, 'the Realtime client shipped');
     console.log('✓ page boots with the engine running locally (no server)');
 
     /* ---- the lobby card makes sense without a server ---- */
@@ -120,7 +125,7 @@ function type(page, sel, value) {
     // that led nowhere, and the host's own seat badged "Away" (4 of 5
     // connected). None of that is true of a table you are sitting at.
     {
-      const solo = await openPage('solo-lobby');
+      const solo = await openPage('solo-lobby', SOLO);
       await until(() => solo.doc.querySelector('.quickplay'), 'home for lobby check');
       type(solo, '#homeName', 'Solo Check');
       click(solo, '.quickplay');
@@ -132,29 +137,39 @@ function type(page, sel, value) {
       console.log('✓ solo lobby shows no fake code, no invite link, nobody Away');
     }
 
-    /* ---- joining by code says something ---- */
-    // On a static host there is nothing to join. The click used to do nothing
-    // at all: no error, no toast, no state change.
+    /* ---- joining by code is a real join now ---- */
+    // The static build used to answer every join with "this build is solo".
+    // It now hosts real tables over Realtime, so an unknown code has to say
+    // that the table is not there — not that joining is impossible.
     {
       const joiner = await openPage('joiner');
       await until(() => joiner.doc.querySelector('#joinCode'), 'join form');
       type(joiner, '#homeName', 'Joiner');
-      type(joiner, '#joinCode', 'ABCD');
+      type(joiner, '#joinCode', 'ZZZZ');
       const form = joiner.doc.querySelector('#joinForm');
       form.dispatchEvent(new joiner.window.Event('submit', { bubbles: true, cancelable: true }));
-      await sleep(400);
-      const notices = [
+      await until(() => {
+        const shown = [
+          ...joiner.doc.querySelectorAll('.toast'),
+          joiner.doc.getElementById('homeError'),
+        ].map((el) => (el ? el.textContent : '')).join(' ');
+        return /table|code|answered|closed/i.test(shown);
+      }, 'an unknown code gets an answer', 25000);
+      const shown = [
         ...joiner.doc.querySelectorAll('.toast'),
-      ].map((el) => el.textContent).join(' ');
-      assert.match(notices, /solo/i, `the player is told what happened ("${notices.trim()}")`);
-      console.log('✓ joining by code explains that solo play has no other tables');
+        joiner.doc.getElementById('homeError'),
+      ].map((el) => (el ? el.textContent : '')).join(' ');
+      assert.ok(!/solo build|solo play has no/i.test(shown),
+        `joining is not refused outright ("${shown.trim()}")`);
+      console.log(`  the answer was: "${shown.replace(/\s+/g, ' ').trim()}"`);
+      console.log('✓ joining by code answers honestly');
     }
 
     /* ---- the countdown actually counts ---- */
     // The timer used to freeze: it read the "now" value baked into the last
     // view, so it never advanced between updates.
     {
-      const waiting = await openPage('timer');
+      const waiting = await openPage('timer', SOLO);
       await until(() => waiting.doc.querySelector('.quickplay'), 'home for timer check');
       type(waiting, '#homeName', 'Timer Check');
       click(waiting, '.quickplay');

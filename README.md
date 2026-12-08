@@ -4,12 +4,19 @@ A real-time social deduction game. Villagers and werewolves sit at the same tabl
 the wolves hunt by night, and by day the village argues, accuses, and votes.
 
 Five to sixteen players, one shared four-letter code, no accounts and no downloads.
-Play with friends online, fill the table with reasoning bots, or watch a game
-somebody else is already playing.
 
-- **[Play online](#run-it)** — a Node server, real sockets, one lobby per code.
-- **[Play alone](#play-alone)** — the engine runs in the page against bots.
-- **[Watch](#spectating)** — anyone with the code can observe without taking a seat.
+**Just want to play?** Open
+**[astralradiance.github.io/Delusion](https://astralradiance.github.io/Delusion/)**.
+Everything is there — create a table, share the code, or play solo against bots
+with no network at all. Nothing to install, nothing to sign up for, no server of
+your own to run.
+
+- **[Play with people](#playing-with-people)** — one player's browser hosts the
+  table; everyone else joins with a code.
+- **[Play alone](#playing-alone)** — the engine runs in the page against bots,
+  online or offline.
+- **[Run the server](#run-it)** — if you want spectating, persistence and a
+  ref that outlives any one browser tab.
 
 ---
 
@@ -17,6 +24,8 @@ somebody else is already playing.
 
 - [Run it](#run-it)
 - [Playing with people](#playing-with-people)
+- [Playing alone](#playing-alone)
+- [How hosting in a browser works](#how-hosting-in-a-browser-works)
 - [The lobby browser](#the-lobby-browser)
 - [Spectating](#spectating)
 - [Reconnecting](#reconnecting)
@@ -37,53 +46,114 @@ somebody else is already playing.
 
 ```bash
 npm install
-npm start            # http://localhost:3000
-npm run dev          # same, restarting on file changes
-npm test             # every suite: roles, bots, engine, lobby, ui, persistence, static
+npm test             # every suite, including a five-player game over a fake Realtime
+npm run dev          # a normal server on http://localhost:3000
 ```
 
-Needs Node 18+. With no configuration at all the server keeps games in memory:
-fine for a LAN night, and every table is lost on restart. See
-[Keeping games alive](#keeping-games-alive-supabase) to fix that.
+Needs Node 18+. You do **not** need this to play: the published site hosts
+tables in browsers. Run it if you want [spectating](#spectating), games that
+survive a restart ([Supabase](#keeping-games-alive-supabase)), or a table that
+does not depend on anybody's tab staying open.
 
 ## Playing with people
 
-Creating a table gives you a **four-letter code**, and that code is the whole
-invite system.
+Creating a table on the home page gives you a **four-letter code**, and that
+code is the whole invite system. It works the same whether you opened the
+published site or a local server.
 
 - **Letters only.** The alphabet skips `I` and `O`, so the code cannot be
   misread as `1` or `0` when it is read down a phone line. Everything the player
-  types is normalised the same way the server stores it: lower case, stray
-  spaces, and hyphens all land on the same table.
-- **Join by typing it** on the home page, or open the invite link
-  (`/join/ABCD`, which pre-fills the code and waits for a name).
-- **Every seat is a browser.** Phone, laptop, tablet — no install.
+  types is normalised: lower case, stray spaces and hyphens all land on the same
+  table.
+- **Join by typing it**, pick it from the lobby browser, or open the invite link
+  (`/?lobby=ABCD`, which pre-fills the code and asks for a name).
+- **Every seat is a browser.** Phone, laptop, tablet — no install, no account.
 - **The host deals.** Once five players are seated the host can start; bots can
-  fill any empty seats, so four friends plus a bot is a real game.
+  fill any empty seat, so four friends plus a bot is a real game.
 
-A wrong code says so plainly ("No lobby with that code"), and a code shorter
-than four letters is caught before it reaches the server.
+A wrong code says so plainly ("No table with that code"), and a code shorter than
+four letters is caught before it leaves the page.
+
+## Playing alone
+
+**Play solo against bots** on the home page seats four bots and deals in one
+click. The engine for a solo table runs in a Web Worker inside the page: no
+network call is made, and the game works in a tunnel, on a plane, or with
+`?mode=local`.
+
+Nothing about solo changes when you are online — it is the same rules, the same
+bots and the same recap, just without the socket.
+
+## How hosting in a browser works
+
+There is no server behind the published site, so one browser is the server. The
+tab that creates a table runs the real game engine; everyone else is a guest
+holding a thin client.
+
+```
+  host tab  ──  authoritative game engine (server/game.js, unchanged)
+      │            ├─ referees every move, holds every role
+      │            └─ broadcasts the public board
+      │
+  Realtime broadcast channel  "delusion:game:ABCD"
+      │
+  ├── guest 1     sends moves, renders the board it is given
+  ├── guest 2
+  └── guest n
+```
+
+The transport is [Supabase Realtime](https://supabase.com/docs/guides/realtime)
+broadcast — a public pub/sub channel, not a database. There are no tables to
+create, no policies to write and no migrations to run; the publishable key ships
+in the build because it is designed to be public.
+
+**What guests can and cannot see.** A guest is sent the *public* board: seats,
+phase, the clock, votes, chat, the dead. It is the same view the server sends a
+spectator — no role is in it. Each guest's own role arrives once, at the deal, in
+a message sealed with a key derived from that seat's private token, so another
+guest reading the channel sees ciphertext. Seats that reconnect get their card
+resealed.
+
+**The honest caveats**, because they matter more than a feature list:
+
+- **The host's tab is the authority.** It has to stay open. If it is closed or
+  refreshed, the table ends and guests are told so. This is the price of having
+  no server.
+- **The host can read every role.** The engine is their tab, so a determined
+  host can inspect their own traffic. Play with people you would play a board
+  game with; the same is true of a physical game and a peeking dealer.
+- **No spectating in this mode.** A watcher would need a second copy of the
+  game, and the only copy is the host's. The **Watch** button is greyed out and
+  says why — see [Spectating](#spectating) for what a server can do.
+- **Nothing is saved.** Close every tab and the game is gone.
 
 ## The lobby browser
 
 The home page lists every table that is open right now: the host's name, how
-many humans are seated, and how full the table is. One tap joins it.
+many humans are seated, and how full it is. One tap joins it.
 
-The list is served from `GET /api/lobbies` and deliberately exposes nothing
-else — a code, a seat count, a phase. No roles, no chat, no tokens. A browser
-list is an invitation, not a window.
+In the browser-hosted build the list is itself a Realtime presence channel
+(`delusion:lobby`): a host announces its table when it opens and every twelve
+seconds after, and listings expire on their own once the host stops announcing.
+Under a real server the same panel is fed by `GET /api/lobbies`.
+
+Either way it deliberately exposes nothing else — a code, a seat count, a phase.
+No roles, no chat, no tokens. A browser list is an invitation, not a window.
 
 ```json
 { "code": "QKRT", "players": 4, "humans": 2, "maxPlayers": 16,
   "host": "Morgan", "inProgress": false }
 ```
 
-On the static build there is no server, so the panel hides itself.
-
 ## Spectating
 
-Tables that have already dealt can be watched. Spectators are a separate kind
-of connection: they get the public board and nothing more.
+**Only the Node server can do this.** Spectators need somebody to hold the game
+who is not a player, and in the browser-hosted mode that somebody is the host's
+tab. The published site greys out **Watch** and explains it rather than opening
+a window that would either leak roles or show nothing.
+
+With `npm start`, tables that have already dealt can be watched. Spectators are a
+separate kind of connection: they get the public board and nothing more.
 
 - no living player's role, not even the wolves' pack list
 - no night choices, no seer notes, no private log
@@ -99,12 +169,16 @@ Open `/watch/ABCD`, or press **Watch** in the lobby browser.
 
 Losing the socket does not lose your seat.
 
-The server keeps the seat warm and the client says what is happening: a banner
-appears ("Reconnecting… · Holding your seat.") instead of the game appearing to
-freeze. On reconnection the stored session token in `localStorage` is replayed
-against `lobby:resume`, and the board comes back with roles, votes and the
-phase clock intact. A seat opened in a second tab takes over cleanly and the
-older tab is told so.
+The client says what is happening — a banner ("Reconnecting… · Holding your
+seat.") instead of a game that appears to have frozen — and the stored session
+token in `localStorage` is replayed on reconnection. A seat opened in a second tab
+takes over cleanly and the older tab is told so.
+
+- **With a server** the game keeps running while you are away: the phase clock
+  is the server's, and you come back to wherever the table has got to.
+- **Browser-hosted** the table lives in the host's tab. If a *guest* refreshes,
+  it rejoins by its token and is resealed its role card. If the *host* refreshes,
+  the table is over — see the caveats above.
 
 ## Roles
 
@@ -167,24 +241,51 @@ happened.
 
 ## Static build (GitHub Pages)
 
-`npm run build:static` produces `dist/`, a fully static site: the engine runs
-inside the page against bots, so there is no server to deploy and no account to
-create.
+`npm run build:static` produces `dist/`, the whole game as files: no server, no
+build step for the visitor, no account.
 
 ```bash
 npm run build:static
-npx serve dist
+npx serve dist          # or any static host
 ```
 
-The deploy workflow in `.github/workflows/pages.yml` runs the tests, builds
-`dist/` and publishes it on every push to `main`.
+```
+dist/
+  index.html             app shell
+  app.js                 the UI
+  styles.css
+  client/entry.js        picks a transport: online, server, or solo
+  client/online.js       host-authoritative play over Supabase Realtime
+  client/runtime.js      the solo engine, in a Web Worker
+  client/delusion-engine.js  server/game.js bundled for the worker
+  client/supabase.js     the Realtime client (vendored, no CDN)
+```
 
-A static host has no shared tables, so anything that needs a server is hidden or
-explained rather than faked: the lobby reads **Table · Solo** with no invite
-code, joining by code says plainly that there is nothing to join, and the lobby
-browser does not appear.
+All paths are relative, so the same `dist/` works at a domain root, under a
+project path, or from a memory stick. The workflow in
+`.github/workflows/pages.yml` runs the tests, builds `dist/` and publishes it on
+every push to `main`; the live copy is at
+**[astralradiance.github.io/Delusion](https://astralradiance.github.io/Delusion/)**.
+
+Everything the home page offers works there:
+
+| Feature | Static build | With `npm start` |
+| --- | --- | --- |
+| Solo against bots | yes, offline | yes |
+| Create a table | yes — this tab hosts it | yes |
+| Join by code | yes | yes |
+| Lobby browser | yes, over Realtime presence | yes, `GET /api/lobbies` |
+| Spectating | no, and the UI says why | yes |
+| Survives the host closing | no | yes |
+| Games survive a restart | no | with Supabase |
+
+`?mode=local` forces the solo engine, `?mode=server` forces a Socket.IO
+connection, and `?speed=N` compresses phase clocks for testing.
 
 ## Keeping games alive (Supabase)
+
+**Server only.** The browser-hosted mode uses Supabase Realtime for transport and
+stores nothing; this section is about the `npm start` server.
 
 By default games live in memory: fast, zero setup, and every table is lost when
 the process restarts. Set two environment variables and live games are written
@@ -298,17 +399,23 @@ server/bots.js      bot reasoning: evidence model, dialogue, decisions, controll
 server/index.js     Express + Socket.IO host: lobbies, browser, clock, presence, cleanup
 server/store.js     durable snapshots to Supabase, hydrate on boot (optional)
 public/             index.html, styles.css, app.js — the client (no build step)
-client/runtime.js   local transport: runs the engine in the page for the static build
-client/entry.js     picks the backend for the hosted build
+client/online.js    browser hosting: one tab runs the engine, guests join by code
+client/runtime.js   solo transport: runs the engine in a Web Worker
+client/entry.js     picks a transport: online, server or solo
 scripts/build-static.js
-                    bundles the engine into dist/ for GitHub Pages
-test/               roles · bots · engine · lobby · ui · persistence · static
+                    bundles the engine and the Realtime client into dist/
+test/               roles · bots · engine · lobby · ui · persistence · static · online
 ```
 
 The server never sends anyone a role they have not earned: `viewFor(playerId)`
 filters the state per socket, so werewolf identities, night targets and seer
 notes cannot be read from the network traffic by a curious villager. Spectators
-go through `spectatorView()`, which filters harder.
+go through `spectatorView()`, which filters harder still.
+
+The browser-hosted mode reuses the same engine and the same filter: guests are
+sent `spectatorView()`, and their own role comes separately, sealed to their seat
+token. `aftermathView()` exists for the one moment the board may carry every
+role — after the game is over, when the recap is meant to reveal it.
 
 ## Tests
 
@@ -320,8 +427,19 @@ npm run test:engine    # real sockets against a real server
 npm run test:lobby     # five humans, one code, the browser, spectating, reconnecting
 npm run test:ui        # the real client in jsdom, every screen
 npm run test:store     # persistence against a fake PostgREST
-npm run test:static    # the built dist/ in jsdom
+npm run test:static    # the built dist/ in jsdom, solo play, deployment shape
+npm run test:online    # five browsers, one table, a whole game over fake Realtime
 ```
+
+The online suite is the one to read if you want to know whether browser hosting
+actually works: it boots the real `dist/` five times in jsdom, hosts a table in
+one page, joins from four more with the four-letter code, deals, plays a full
+game through nights and votes, and asserts that no living player's role ever
+appears in another page's board. The only fake is the Realtime hop — a
+twenty-line in-process pub/sub — because the sandbox cannot reach
+`*.supabase.co` and a test that needed the network would fail for the wrong
+reasons. It also covers the ugly case: every subscription silently never
+confirming, with solo play still seating five and dealing.
 
 The bot suite simulates all-bot games on a virtual clock and seeds its own
 random stream, so a run is reproducible and the balance assertions cannot
@@ -337,7 +455,15 @@ Ideas that fit the engine, roughly in order of value:
   project; the session token in `localStorage` is the seed of it. Deliberately
   not built yet: the game is better when there is no sign-up wall.
 - **Installable PWA** — solo mode already runs entirely in the browser, so
-  caching `dist/` gives a real offline game and a home-screen icon.
+  caching `dist/` gives a real offline game and a home-screen icon. The missing
+  piece is only the manifest and a service worker.
+- **Spectating in browser-hosted mode** — it needs a second authority that is
+  not a player. The options are an always-on relay (a server, which is what this
+  mode exists to avoid) or replaying the whole game to a watcher, which is a
+  bigger change than it sounds.
+- **Surviving a host refresh** — a guest could be promoted to host mid-game if
+  seats could hand over the sealed role cards. Possible, and the reason the
+  limitation above is written down rather than hidden.
 - **Dead chat** — a ghost channel, which is half the fun in person.
 - **Voice** — WebRTC rooms would remove the need for a separate call.
 - **Speaking order** — a timed rotation, so the fastest typist stops dominating

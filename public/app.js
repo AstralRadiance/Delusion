@@ -31,6 +31,11 @@
     // so the UI can tell "still loading" from "nobody is playing".
     lobbies: null,
     lobbiesError: null,
+    // Set by the transport's mode event: who is running the engine here.
+    hosting: false,
+    tableCode: null,
+    // Set by the transport: can this build show a live table to a stranger?
+    canSpectate: false,
     // Reconnect: how many times we have retried, and when the socket last
     // dropped. A seat is never lost on a brief disconnect — the server holds
     // it for a grace period and we resume with the stored token.
@@ -75,7 +80,7 @@
 
   const initial = (name) => (String(name || '?').trim()[0] || '?').toUpperCase();
 
-  function toast(message, tone = 'info') {
+  function toast(message, tone = 'info', duration = 3400) {
     if (!message) return;
     const host = $('#toasts');
     const el = document.createElement('div');
@@ -86,7 +91,7 @@
     setTimeout(() => {
       el.classList.add('is-out');
       setTimeout(() => el.remove(), 320);
-    }, 3400);
+    }, duration);
   }
 
   async function call(event, payload = {}) {
@@ -223,13 +228,25 @@
    * is the normal case there and simply hides the panel.
    */
   async function loadLobbies() {
-    if (S.localMode) return;
+    // Solo play has no shared tables to list.
+    if (S.localMode) {
+      S.lobbies = [];
+      return;
+    }
     try {
-      const res = await fetch('/api/lobbies', { headers: { accept: 'application/json' } });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      S.lobbies = Array.isArray(data.lobbies) ? data.lobbies : [];
-      S.lobbiesError = null;
+      // The browser-hosted build knows its own directory; the Node server
+      // answers over HTTP. Same shape either way.
+      if (typeof socket.lobbies === 'function') {
+        const data = socket.lobbies();
+        S.lobbies = Array.isArray(data.lobbies) ? data.lobbies : [];
+        S.lobbiesError = null;
+      } else {
+        const res = await fetch('/api/lobbies', { headers: { accept: 'application/json' } });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        S.lobbies = Array.isArray(data.lobbies) ? data.lobbies : [];
+        S.lobbiesError = null;
+      }
     } catch (err) {
       S.lobbies = [];
       S.lobbiesError = err.message;
@@ -258,9 +275,11 @@
         </span>
         ${
           lobby.inProgress
-            ? `<button class="btn btn--ghost btn--xs" data-act="spectate" data-code="${esc(
-                lobby.code
-              )}" type="button">Watch</button>`
+            ? S.canSpectate
+              ? `<button class="btn btn--ghost btn--xs" data-act="spectate" data-code="${esc(
+                  lobby.code
+                )}" type="button">Watch</button>`
+              : `<span class="hint" title="A table hosted in a browser has no spare view to watch from.">In play</span>`
             : `<button class="btn btn--secondary btn--xs" data-act="browse-join" data-code="${esc(
                 lobby.code
               )}" type="button">Join</button>`
@@ -271,7 +290,7 @@
       S.lobbies.length === 0
         ? `<p class="browser__empty">${
             S.lobbiesError
-              ? 'This build runs on a static host, so there are no shared tables to browse.'
+              ? 'Could not reach the lobby directory. Check your connection and refresh.'
               : 'Nobody has a table open. Create one and it will appear here.'
           }</p>`
         : `<ul class="browser__list">
@@ -303,7 +322,8 @@
           <h1 class="hero-title">The village is quiet.<br /><em>Something is not.</em></h1>
           <p class="hero-sub">
             Werewolves hide among villagers, taking one life a night. Talk, accuse and vote
-            before they outnumber you. Five to sixteen players — no downloads, no accounts.
+            before they outnumber them. Five to sixteen players — no downloads, no accounts,
+            and one of these browsers runs the table.
           </p>
 
           <div class="hero-actions">
@@ -322,7 +342,7 @@
             </span>
             <span>
               <b>Play solo against bots</b>
-              <span>Instant game — five seats, three bots that reason, accuse and vote.</span>
+              <span>Works offline. Five seats, four bots that reason, accuse and vote.</span>
             </span>
             <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" class="quickplay__arrow"><path d="M5 12h14m-5-6 6 6-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </button>
@@ -563,6 +583,11 @@
               <span class="hint">${
                 botCount ? `${botCount} bot${botCount === 1 ? '' : 's'} · ` : ''
               }${view.players.filter((p) => p.connected).length} connected</span>
+              ${
+                S.hosting
+                  ? '<span class="hint hint--host">This tab is hosting the table — it has to stay open.</span>'
+                  : ''
+              }
             </header>
             <ul class="seat-list">
               ${view.players.map((p) => seatHTML(p, { me: p.isYou })).join('')}
@@ -1315,109 +1340,148 @@
 
   /* ------------------------------ socket -------------------------- */
 
-  socket.on('connect', () => {
-    S.connected = true;
-    const wasReconnecting = S.reconnecting;
-    S.reconnecting = false;
-    clearInterval(S.reconnectTicker);
-    if (wasReconnecting && S.view) toast('Back in. Your seat was kept.', 'success');
-    if (S.session) {
-      socket.emit('lobby:resume', { code: S.session.code, token: S.session.token }, (res) => {
-        if (res && res.ok) {
-          S.session = { ...S.session, ...res.session };
-          saveSession(S.session);
-        } else if (res && res.error === 'lost') {
-          saveSession(null);
-          S.view = null;
-          render();
-          toast('That table has closed.', 'info');
-        }
-      });
-    }
-  });
-
-  socket.on('disconnect', () => {
-    S.connected = false;
-    // Only treat it as a reconnect if we were actually in a game — a visitor
-    // on the home page does not need a "reconnecting" banner.
-    if (S.view || S.session) {
-      S.reconnecting = true;
-      S.disconnectedAt = Date.now();
-      render();
-      // Update the "holding your seat" line while we wait.
+  /** Everything the UI listens for on a transport. Re-runnable, because the
+   *  static build swaps transports when a player goes solo. */
+  function wireSocket(target) {
+    target.on('connect', () => {
+      S.connected = true;
+      const wasReconnecting = S.reconnecting;
+      S.reconnecting = false;
       clearInterval(S.reconnectTicker);
-      S.reconnectTicker = setInterval(() => {
-        if (!S.reconnecting) return clearInterval(S.reconnectTicker);
-        const el = document.querySelector('.conn--lost span:last-child');
-        if (el) {
-          const secs = Math.round((Date.now() - S.disconnectedAt) / 1000);
-          el.textContent = secs < 50 ? 'Holding your seat.' : 'Your seat is still yours for a little longer.';
-        }
-      }, 1000);
-    }
-  });
+      if (wasReconnecting && S.view) toast('Back in. Your seat was kept.', 'success');
+      if (S.session) {
+        target.emit('lobby:resume', { code: S.session.code, token: S.session.token }, (res) => {
+          if (res && res.ok) {
+            S.session = { ...S.session, ...res.session };
+            saveSession(S.session);
+          } else if (res && res.error === 'lost') {
+            saveSession(null);
+            S.view = null;
+            render();
+            toast('That table has closed.', 'info');
+          }
+        });
+      }
+    });
 
-  socket.on('connect_error', () => {
-    S.connected = false;
-    if (S.view || S.session) {
-      S.reconnecting = true;
-      if (!S.disconnectedAt) S.disconnectedAt = Date.now();
-      render();
-    }
-  });
+    target.on('disconnect', () => {
+      S.connected = false;
+      // Only treat it as a reconnect if we were actually in a game — a visitor
+      // on the home page does not need a "reconnecting" banner.
+      if (S.view || S.session) {
+        S.reconnecting = true;
+        S.disconnectedAt = Date.now();
+        render();
+        // Update the "holding your seat" line while we wait.
+        clearInterval(S.reconnectTicker);
+        S.reconnectTicker = setInterval(() => {
+          if (!S.reconnecting) return clearInterval(S.reconnectTicker);
+          const el = document.querySelector('.conn--lost span:last-child');
+          if (el) {
+            const secs = Math.round((Date.now() - S.disconnectedAt) / 1000);
+            el.textContent = secs < 50 ? 'Holding your seat.' : 'Your seat is still yours for a little longer.';
+          }
+        }, 1000);
+      }
+    });
 
-  socket.on('mode', (mode) => {
-    if (mode && typeof mode.local === 'boolean') {
-      S.localMode = mode.local;
+    target.on('connect_error', () => {
+      S.connected = false;
+      if (S.view || S.session) {
+        S.reconnecting = true;
+        if (!S.disconnectedAt) S.disconnectedAt = Date.now();
+        render();
+      }
+    });
+
+    // Live lobby directory. The browser-hosted build pushes changes; polling is
+    // only a backstop for the HTTP one.
+    target.on('lobbies', (data) => {
+      if (!data || !Array.isArray(data.lobbies)) return;
+      S.lobbies = data.lobbies;
+      S.lobbiesError = null;
+      if (!S.view) render();
+    });
+
+    target.on('mode', (mode) => {
+      if (!mode) return;
+      if (typeof mode.local === 'boolean') S.localMode = mode.local;
+      S.hosting = !!mode.hosting;
+      if (mode.code) S.tableCode = mode.code;
       if (S.view) render();
-    }
-  });
+      loadLobbies();
+    });
 
-  socket.on('state', (view) => {
-    if (!view) return;
-    // Stamp the arrival and measure the clock we should be counting against.
-    // The offset is learned once per phase: re-measuring on every message would
-    // make the countdown jitter every time a bot spoke.
-    S.viewReceivedAt = Date.now();
-    if (view.serverNow && (!S.view || S.view.phase !== view.phase)) {
-      S.clockOffset = view.serverNow - Date.now();
-    }
-    if (view.phase !== S.lastPhase) {
-      if (view.phase === 'reveal') S.revealAck = false;
-      S.lastPhase = view.phase;
-    }
-    if (view.you && view.you.role !== S.lastRole) {
-      if (view.you.role && view.phase === 'reveal') S.revealAck = false;
-      S.lastRole = view.you.role;
-    }
-    S.view = view;
-    S.ready = true;
-    if (S.session && S.session.code !== view.code) {
-      saveSession({ ...S.session, code: view.code });
-    }
-    render();
-  });
+    target.on('state', (view) => {
+      if (!view) return;
+      // Stamp the arrival and measure the clock we should be counting against.
+      // The offset is learned once per phase: re-measuring on every message would
+      // make the countdown jitter every time a bot spoke.
+      S.viewReceivedAt = Date.now();
+      if (view.serverNow && (!S.view || S.view.phase !== view.phase)) {
+        S.clockOffset = view.serverNow - Date.now();
+      }
+      if (view.phase !== S.lastPhase) {
+        if (view.phase === 'reveal') S.revealAck = false;
+        S.lastPhase = view.phase;
+      }
+      if (view.you && view.you.role !== S.lastRole) {
+        if (view.you.role && view.phase === 'reveal') S.revealAck = false;
+        S.lastRole = view.you.role;
+      }
+      S.view = view;
+      S.ready = true;
+      if (S.session && S.session.code !== view.code) {
+        saveSession({ ...S.session, code: view.code });
+      }
+      render();
+    });
 
-  socket.on('stats', (stats) => {
-    S.stats = stats || S.stats;
-    updateStats();
-  });
-
-  socket.on('presence', (presence) => {
-    if (presence && S.view && presence.code === S.view.code) {
-      S.stats = { ...S.stats, players: presence.connected };
+    target.on('stats', (stats) => {
+      S.stats = stats || S.stats;
       updateStats();
-    }
-  });
+    });
 
-  socket.on('error:toast', (message) => toast(message, 'error'));
+    target.on('presence', (presence) => {
+      if (presence && S.view && presence.code === S.view.code) {
+        S.stats = { ...S.stats, players: presence.connected };
+        updateStats();
+      }
+    });
 
-  socket.on('session:replaced', () => {
-    toast('This seat was opened in another tab.', 'info');
-    saveSession(null);
-    S.view = null;
-    render();
-  });
+    target.on('error:toast', (message) => toast(message, 'error'));
+
+    // The host closed the tab or ended the table.
+    target.on('table:closed', () => {
+      saveSession(null);
+      S.view = null;
+      S.localMode = false;
+      history.replaceState({}, '', '/');
+      render();
+      loadLobbies();
+      toast('The host closed the table.', 'info');
+    });
+
+    target.on('session:replaced', () => {
+      toast('This seat was opened in another tab.', 'info');
+      saveSession(null);
+      S.view = null;
+      render();
+    });
+  }
+
+  wireSocket(socket);
+
+  /** Leave a solo table and return the page to its normal transport. */
+  function restoreTransport() {
+    if (window.__delusionMode !== 'local' || !window.__delusionOnlineSocket) return;
+    setTimeout(() => {
+      window.__delusionOnlineSocket = null;
+      window.__delusionMode = 'online';
+      socket = window.createDelusionSocket({ local: false }).socket;
+      wireSocket(socket);
+    }, 0);
+  }
 
   /* ------------------------------ actions ------------------------- */
 
@@ -1436,6 +1500,18 @@
     }
     localStorage.setItem(NAME_KEY, name);
     clearHomeError();
+
+    // Solo play runs the engine in a worker in this tab, so it must never
+    // depend on a network that may be down. Swap to the local transport for
+    // this table and put the online one back when the player leaves.
+    if (solo && window.createDelusionLocalSocket) {
+      window.__delusionOnlineSocket = socket;
+      window.__delusionMode = 'local';
+      socket = window.createDelusionLocalSocket();
+      wireSocket(socket);
+      if (!socket.connected) socket.connect();
+    }
+
     const res = await call('lobby:create', { name });
     if (res.ok && res.session) {
       saveSession({ code: res.session.code, token: res.session.token, name: res.session.name });
@@ -1466,7 +1542,12 @@
     if (res.ok && res.session) {
       saveSession({ code: res.session.code, token: res.session.token, name: res.session.name });
       history.replaceState({}, '', `/?lobby=${res.session.code}`);
+      return;
     }
+    // Say why. A cross-network join can fail by silence (nobody there) or by
+    // refusal (table closed, game already under way); both deserve words.
+    showHomeError(res.error || 'Could not join that table. Check the code and try again.');
+    $('#joinCode')?.focus();
   }
 
   function showHomeError(message) {
@@ -1547,11 +1628,24 @@
       }
       if (act === 'spectate') {
         const code = action.dataset.code;
+        // In the browser-hosted build there is no spare view: the table lives
+        // in the host's tab. A table that the transport can actually stream
+        // says so; anything else gets told, not left clicking into nothing.
+        if (!S.canSpectate) {
+          toast(
+            'That table is running inside its host’s browser, so there is no view to watch from. Ask them to set up a server for spectators.',
+            'info',
+            7000
+          );
+          return;
+        }
         const res = await call('lobby:spectate', { code });
         if (res.ok) {
           saveSession(null);
           history.replaceState({}, '', `/watch/${code}`);
           toast('Watching — you only see what everyone at the table sees.', 'info');
+        } else {
+          toast(res.error || 'That table is not open for watching.', 'error');
         }
         return;
       }
@@ -1587,8 +1681,10 @@
         saveSession(null);
         S.view = null;
         S.lobbies = null;
+        S.localMode = false;
         history.replaceState({}, '', '/');
         render();
+        restoreTransport();
         loadLobbies();
         return;
       }

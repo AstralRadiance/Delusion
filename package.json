@@ -2,18 +2,19 @@
   "name": "delusion",
   "version": "0.1.0",
   "private": true,
-  "description": "Delusion \u2014 a real-time social deduction game. Find the werewolves hiding among you.",
+  "description": "Delusion — a real-time social deduction game. Find the werewolves hiding among you.",
   "main": "server/index.js",
   "scripts": {
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
     "build:static": "node scripts/build-static.js",
     "serve:static": "node scripts/serve-static.js",
-    "test": "node test/roles.test.js && node test/bots.test.js && node test/engine.test.js && node test/lobby.test.js && node test/ui.test.js && node test/store.test.js && npm run build:static && node test/static.test.js",
+    "test": "node test/roles.test.js && node test/bots.test.js && node test/engine.test.js && node test/lobby.test.js && node test/ui.test.js && node test/store.test.js && npm run build:static && node test/static.test.js && node test/online.test.js",
     "test:bots": "node test/bots.test.js",
     "test:engine": "node test/engine.test.js",
     "test:ui": "node test/ui.test.js",
     "test:static": "node test/static.test.js",
+    "test:online": "node test/online.test.js",
     "test:store": "node test/store.test.js",
     "test:roles": "node test/roles.test.js",
     "test:lobby": "node test/lobby.test.js"
@@ -22,6 +23,7 @@
     "node": ">=18"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.120.0",
     "express": "^4.21.2",
     "socket.io": "^4.8.1"
   },
