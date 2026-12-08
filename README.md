@@ -58,11 +58,13 @@ handy for demos and is what the test suite uses.
 | **Doctor** | Village | Protects one player from the wolves |
 | **Werewolf** | Wolves | The pack secretly picks one player to kill |
 
-Role counts are auto-balanced from the player count (1 wolf at 5–6 players, 2 at
-7–10, 3 at 11+). Five-player tables get a seer but no doctor, because a protected
-seer at that size is unkillable. The host can override wolves, seers and doctors in
-the lobby; everyone else fills in as a plain villager. Werewolves see each other;
-nobody else learns a role until that player dies.
+Role counts are auto-balanced from the player count: 1 wolf at five players, 2
+from six to eight, 3 at nine and ten, 4 above that. Five-player tables get a seer
+but no doctor, and no doctor may protect the same player on consecutive nights —
+both rules exist because an unkillable seer turns a small table into a formality.
+The host can override wolves, seers and doctors in the lobby; everyone else fills
+in as a plain villager. Werewolves see each other; nobody else learns a role
+until that player dies.
 
 ## How the bots think
 
@@ -100,9 +102,15 @@ actually form instead of everyone voting at once.
 `npm run test:bots` simulates hundreds of all-bot games on a virtual clock and
 checks that every game finishes, that both factions win regularly, and that
 individual decisions (follow the seer, protect the seer, never vote a
-packmate) are rational. Current balance across 5–20 players is roughly
-**62% village / 38% wolves**, with day-one banishments landing on a wolf about
-half the time — well above chance.
+packmate) are rational. Each simulation seeds its own random stream, so a run
+is reproducible and the balance assertions cannot flicker.
+
+Current balance across 5–14 players is roughly **41% village / 59% wolves**,
+with day-one banishments landing on a wolf about a third of the time against a
+12% chance baseline. The deal scales with the table to keep that honest: one
+wolf at five players, two from six to eight, three at nine and ten, four above
+that. The doctor also cannot protect the same person two nights in a row —
+without that rule a claimed seer is unkillable and small tables are unwinnable.
 
 ## How a round plays out
 

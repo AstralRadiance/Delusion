@@ -104,7 +104,10 @@ function topPick(counts) {
 
 function suggestedRoles(playerCount) {
   return {
-    werewolf: playerCount >= 11 ? 3 : playerCount >= 7 ? 2 : 1,
+    // Measured over hundreds of bot games per table size, so the default deal
+    // gives both sides a real chance: one wolf at five, two from six to eight,
+    // three at nine and ten, four from eleven up.
+    werewolf: playerCount >= 11 ? 4 : playerCount >= 9 ? 3 : playerCount >= 6 ? 2 : 1,
     // Five players is the tightest table: one wolf, one seer, no doctor. With
     // a doctor at this size the seer is simply unkillable and the game tilts.
     doctor: playerCount >= 6 ? 1 : 0,
@@ -136,6 +139,7 @@ class Game {
     this.accusations = [];
     this.history = [];
     this.lastNight = null;
+    this.lastSavedId = null;
     this.lastVerdict = null;
     this.log = [];
     this.tick = this.tick.bind(this);
@@ -163,7 +167,7 @@ class Game {
     return this.living.filter((p) => p.role === 'werewolf');
   }
 
-  addPlayer({ name, token = null, bot = false }) {
+  addPlayer({ name, token = null, bot = false, id = null }) {
     if (this.phase !== 'lobby') return { error: 'This game has already started.' };
 
     // Rejoin with an existing token (e.g. a page refresh).
@@ -185,7 +189,8 @@ class Game {
     if (taken) return { error: 'That name is already taken in this lobby.' };
 
     const player = {
-      id: randomUUID().slice(0, 8),
+      // Deterministic ids let a simulation reproduce an identical table.
+      id: id || randomUUID().slice(0, 8),
       token: randomUUID(),
       name: clean,
       socketId: null,
@@ -327,6 +332,11 @@ class Game {
 
   /* ---- game flow -------------------------------------------------- */
 
+  /** The default role deal for a table of this size. */
+  static suggestedRoles(playerCount) {
+    return suggestedRoles(playerCount);
+  }
+
   start(byId) {
     const problem = this.validateStart(byId);
     if (problem) return { error: problem };
@@ -462,6 +472,12 @@ class Game {
     const target = this.players.get(targetId);
     if (!target || !target.alive) return { error: 'Choose a living player.' };
 
+    if (player.role === 'doctor' && this.lastSavedId === targetId) {
+      // Standard table rule: no two nights of cover on the same person, or a
+      // protected seer becomes unkillable and a one-wolf game unwinnable.
+      return { error: 'You protected them last night — pick someone else.' };
+    }
+
     if (player.role === 'seer') {
       if (player.nightAction) return { error: 'You have already looked into the night.' };
       player.nightAction = { targetId };
@@ -500,12 +516,14 @@ class Game {
 
     const deaths = [];
     let saved = false;
+    this.lastSavedId = null;
 
     if (attackTargetId) {
       const victim = this.players.get(attackTargetId);
       if (victim && victim.alive) {
         if (protectedIds.has(attackTargetId)) {
           saved = true;
+          this.lastSavedId = attackTargetId;
         } else {
           this.kill(victim);
           deaths.push({ id: victim.id, name: victim.name, role: victim.role, cause: 'werewolves' });
@@ -660,6 +678,7 @@ class Game {
     this.day = 0;
     this.phaseEndsAt = null;
     this.lastNight = null;
+    this.lastSavedId = null;
     this.lastVerdict = null;
     this.claims = [];
     this.accusations = [];

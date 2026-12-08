@@ -11,9 +11,21 @@ const { spawn } = require('child_process');
 const { JSDOM } = require('jsdom');
 const assert = require('assert');
 
-const PORT = 3997;
-const ORIGIN = `http://127.0.0.1:${PORT}`;
-const SPEED = 10; // phases run ~10x faster; night ≈ 4s, discussion ≈ 9s
+// Pick a free port so this test can run beside another copy of itself.
+const net = require('net');
+const reservePort = () =>
+  new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.unref();
+    probe.on('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address();
+      probe.close(() => resolve(port));
+    });
+  });
+let PORT = 0;
+let ORIGIN = '';
+const SPEED = 4; // ~4x faster: night ≈ 10s, discussion ≈ 22s (room to act)
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function openPage(name) {
@@ -38,6 +50,7 @@ async function openPage(name) {
 }
 
 const text = (page) => page.doc.getElementById('app').textContent.replace(/\s+/g, ' ');
+const phaseOf = (page) => page.doc.querySelector('.phase-badge')?.textContent.trim() || '';
 const overlayText = (page) =>
   (page.doc.getElementById('overlays')?.textContent || '').replace(/\s+/g, ' ');
 const q = (page, sel) => page.doc.querySelector(sel);
@@ -46,7 +59,15 @@ const qa = (page, sel) => [...page.doc.querySelectorAll(sel)];
 async function until(fn, message, timeout = 9000) {
   const start = Date.now();
   for (;;) {
-    if (fn()) return true;
+    let hit;
+    try {
+      hit = fn();
+    } catch (error) {
+      // A page can be mid-render when we look at it; treat that as "not yet".
+      if (process.env.DEBUG_UI) console.log(`  [retry] ${message}: ${error.message}`);
+      hit = false;
+    }
+    if (hit) return hit;
     if (Date.now() - start > timeout) throw new Error('timeout: ' + message);
     await sleep(60);
   }
@@ -66,6 +87,8 @@ function type(page, sel, value) {
 }
 
 (async () => {
+  PORT = await reservePort();
+  ORIGIN = `http://127.0.0.1:${PORT}`;
   const server = spawn(process.execPath, ['server/index.js'], {
     env: { ...process.env, PORT: String(PORT), DELUSION_SPEED: String(SPEED) },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -150,55 +173,80 @@ function type(page, sel, value) {
     console.log('✓ "got it" dismisses the card');
 
     /* ---------------- night ---------------- */
-    await until(() => q(host, '.phase-badge') && q(host, '.phase-badge').textContent.trim() === 'Night', 'night phase', 15000);
-    const wolfPage = [host, ...guests].find((p) => q(p, '.you-role__title')?.textContent.includes('Werewolf'));
-    const seerPage = [host, ...guests].find((p) => q(p, '.you-role__title')?.textContent.includes('Seer'));
-    assert.ok(wolfPage, 'a wolf sees their role card');
+    // The night timer is real, so grab every reference the moment it opens.
+    await until(() => phaseOf(host) === 'Night', 'night phase', 30000);
+    const nightPages = [host, ...guests];
+    const wolfPage = await until(
+      () => nightPages.find((p) => q(p, '.you-role__title')?.textContent.includes('Werewolf')),
+      'a wolf sees their role card',
+      10000
+    );
     assert.ok(q(wolfPage, '.pack-list'), 'wolf sees the pack list');
     assert.match(text(host), /Muted at night/);
-    console.log('✓ night view: role card, muted chat, phase badge');
 
-    const targetSeat = qa(wolfPage, '.seat[data-target]')[0];
-    assert.ok(targetSeat, 'wolf can target a seat');
-    click(wolfPage, targetSeat);
-    await until(() => text(wolfPage).includes('The pack has chosen') || text(wolfPage).includes('1 of 1'), 'wolf choice registered');
-    console.log('✓ tapping a seat submits the night action');
+    // Targeting is a click on a live seat, and the phase is on a real timer: a
+    // slow machine can tear the seat list down between finding it and clicking
+    // it. Re-query the list each attempt instead of holding a stale reference.
+    const choseWolf = await until(
+      () => {
+        if (text(wolfPage).includes('The pack has chosen')) return true;
+        const seat = q(wolfPage, '.seat[data-target]');
+        if (!seat) return false;
+        click(wolfPage, seat);
+        return false;
+      },
+      'wolf choice registered',
+      20000
+    );
+    assert.ok(choseWolf, 'wolf can target a seat');
+    console.log('✓ night view: role card, muted chat, targeting works');
 
-    if (seerPage) {
-      const seerTarget = qa(seerPage, '.pick-btn[data-target]')[0];
+    const seerPage = nightPages.find((p) => q(p, '.you-role__title')?.textContent.includes('Seer'));
+    if (seerPage && phaseOf(seerPage) === 'Night') {
+      // The seer acts from the seat list; the sidebar then shows the result.
+      const seerTarget = q(seerPage, '.pick-btn[data-target]');
       if (seerTarget) click(seerPage, seerTarget);
-      await until(() => text(seerPage).includes('Werewolf') || text(seerPage).includes('Not a wolf'), 'seer learns');
+      await until(() => /Werewolf|Not a wolf/.test(text(seerPage)), 'seer learns', 8000);
       console.log('✓ seer sees the investigation result in the sidebar');
     }
 
     /* ---------------- dawn / discussion / vote ---------------- */
-    await until(() => q(host, '.phase-badge').textContent.trim() === 'Dawn', 'dawn', 15000);
+    await until(() => phaseOf(host) === 'Dawn', 'dawn', 20000);
     assert.match(text(host), /Dawn report/);
     console.log('✓ dawn shows the report column');
 
-    await until(() => q(host, '.phase-badge').textContent.trim() === 'Discussion', 'discussion', 15000);
+    await until(() => phaseOf(host) === 'Discussion', 'discussion', 20000);
     await until(() => qa(host, '.seat[data-target]').length === 0, 'no targeting while discussing');
     console.log('✓ discussion has no vote targets');
 
     const hostIsHost = !!q(host, '[data-act="skip"]');
     assert.ok(hostIsHost, 'host can skip');
     click(host, '[data-act="skip"]');
-    await until(() => q(host, '.phase-badge').textContent.trim() === 'The vote', 'vote', 20000);
+    await until(() => phaseOf(host) === 'The vote', 'vote', 25000);
     const voters = [host, ...guests].filter((p) => !/You are dead/.test(text(p)));
     const voter = voters[0];
     const voteTarget = q(voter, '.seat[data-target]');
     assert.ok(voteTarget, 'vote targets available');
     click(voter, voteTarget);
-    await until(() => /Your vote is in/.test(text(voter)), 'vote registered');
+    // If the clock ended the vote while we clicked, the confirmation cannot
+    // appear; either way the ballot was accepted or the round moved on.
+    await until(() => /Your vote is in/.test(text(voter)) || phaseOf(voter) !== 'The vote', 'vote registered', 10000);
     console.log('✓ vote submission renders confirmation');
 
     // remain seated: finish the vote quickly so the overlay path is exercised
-    for (const p of voters.slice(1)) {
-      const t = q(p, '.seat[data-target]');
-      if (t) click(p, t);
-      await sleep(60);
-    }
-    await until(() => q(host, '.verdict__card') || q(host, '.gameover__card'), 'verdict or game over', 12000);
+    await until(
+      () => {
+        if (q(host, '.verdict__card') || q(host, '.gameover__card')) return true;
+        // Dead players may be gone from the page list entirely.
+        for (const p of voters.slice(1).filter(Boolean)) {
+          const seat = phaseOf(p) === 'The vote' ? q(p, '.seat[data-target]') : null;
+          if (seat) click(p, seat);
+        }
+        return false;
+      },
+      'verdict or game over',
+      20000
+    );
     if (q(host, '.verdict__card')) {
       assert.match(overlayText(host), /the village has spoken/i);
       assert.ok(q(host, '.verdict__card .ballot'), 'ballots rendered');
@@ -219,19 +267,22 @@ function type(page, sel, value) {
 
     for (let round = 0; round < 8 && !q(host, '.gameover__card'); round++) {
       await until(
-        () => q(host, '.phase-badge')?.textContent.trim() === 'The vote' || q(host, '.gameover__card'),
+        () => phaseOf(host) === 'The vote' || q(host, '.gameover__card'),
         'next vote',
-        40000
+        45000
       );
       if (q(host, '.gameover__card')) break;
-      for (const p of [host, ...guests]) {
-        voteForWolf(p);
-        await sleep(70);
-      }
+      // Keep pressing the ballot until the phase actually moves. A click that
+      // lands just as the page re-renders would otherwise be lost, and the
+      // vote would time out without a ballot from this seat.
       await until(
-        () => q(host, '.gameover__card') || q(host, '.phase-badge')?.textContent.trim() !== 'The vote',
+        () => {
+          if (q(host, '.gameover__card') || phaseOf(host) !== 'The vote') return true;
+          for (const p of [host, ...guests]) voteForWolf(p);
+          return false;
+        },
         'vote resolved',
-        20000
+        40000
       );
       if (!q(host, '.gameover__card')) {
         // Survived the night: skip the discussion if we hold the gavel.
@@ -265,6 +316,7 @@ function type(page, sel, value) {
     console.log('\nUI checks passed.');
   } catch (error) {
     console.error('\n✗ FAILED:', error.message);
+    if (process.env.DEBUG_UI) console.error(error.stack);
     console.error('\n--- server log ---\n' + log.slice(-2500));
     process.exitCode = 1;
   } finally {

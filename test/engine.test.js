@@ -8,8 +8,21 @@ const { spawn } = require('child_process');
 const { io } = require('socket.io-client');
 const assert = require('assert');
 
-const PORT = 3999;
-const URL = `http://127.0.0.1:${PORT}`;
+// Pick a free port at runtime instead of hard-coding one: two test runs on the
+// same machine (or a leftover server) must not fight over a single port.
+const net = require('net');
+const reservePort = () =>
+  new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.unref();
+    probe.on('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const { port } = probe.address();
+      probe.close(() => resolve(port));
+    });
+  });
+let PORT = 0;
+let URL = '';
 const SPEED = 20; // phases run ~20x faster within the server process
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -41,6 +54,8 @@ async function waitFor(socket, predicate, timeout = 8000) {
 const latest = (socket) => socket.views[socket.views.length - 1];
 
 (async () => {
+  PORT = await reservePort();
+  URL = `http://127.0.0.1:${PORT}`;
   const server = spawn(process.execPath, ['server/index.js'], {
     env: { ...process.env, PORT: String(PORT), DELUSION_SPEED: String(SPEED) },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -103,6 +118,16 @@ const latest = (socket) => socket.views[socket.views.length - 1];
     assert.strictEqual(lobbyView.rolePlan.seer, 1);
     assert.strictEqual(lobbyView.rolePlan.villager, 3);
     console.log('✓ 5 players in lobby, auto role plan = 1 wolf / 1 seer / 3 villagers');
+
+    // The deal has to keep pace with the table, or mid-size games become a
+    // foregone conclusion: two wolves from six players, three from nine.
+    const { suggestedRoles } = require('../server/game');
+    assert.deepStrictEqual(
+      [suggestedRoles(6).werewolf, suggestedRoles(8).werewolf, suggestedRoles(9).werewolf, suggestedRoles(11).werewolf],
+      [2, 2, 3, 4],
+      'wolf count scales with the table'
+    );
+    console.log('✓ the deal scales with the table (2 ⌁ 6–8, 3 ⌁ 9–10, 4 ⌁ 11+)');
 
     // host-only settings
     const guestTry = await emit(guests[0], 'lobby:settings', { werewolf: 2 });

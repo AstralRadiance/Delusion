@@ -230,7 +230,12 @@ function suspicionTable(ctx) {
     }
     const caught = ctx.contradictions ? ctx.contradictions.get(claim.playerId) || 0 : 0;
     if (caught > 3) add(claim.playerId, 5 + caught);
-    if (claim.role === 'doctor') add(claim.playerId, -0.3);
+    if (claim.role === 'doctor') {
+      // Doctors are judged by save reports. No save after a night or two of
+      // play makes the claim look like cover.
+      const saves = (view.history || []).filter((h) => h.type === 'night' && h.saved).length;
+      add(claim.playerId, saves > 0 ? -0.6 : 0.9);
+    }
     if (claim.role === 'werewolf') add(claim.playerId, -0.2); // jester-ish bluff
   }
 
@@ -625,7 +630,9 @@ function decideVote(view) {
   // Late in the vote, a village bot joins the biggest existing wagon if its own
   // candidate cannot win — a split vote is worse than an imperfect one.
   if (me.role !== 'werewolf' && desire) {
-    const remaining = view.phaseEndsAt ? view.phaseEndsAt - Date.now() : 0;
+    // Use the server clock from the view, never the host's own clock: a bot
+    // reasoning in a simulation has a virtual clock, not a wall clock.
+    const remaining = view.phaseEndsAt ? view.phaseEndsAt - (view.serverNow || Date.now()) : 0;
     const urgent = remaining < ((view.phaseDuration || 30) * 1000) / 2;
     const tally = new Map();
     for (const p of ctx.players) if (p.vote && p.vote !== 'skip') tally.set(p.vote, (tally.get(p.vote) || 0) + 1);
@@ -752,19 +759,44 @@ function planFor(view) {
       }
     }
 
-    // A wolf brave enough to counter-claim a real seer.
+    // A wolf counter-claims only when the seer has the pack cornered: it is a
+    // desperate play, not a routine one. Pick a plausible "clear" as the story,
+    // never a packmate, or the claim exposes the whole pack.
+    const seerAccusedUs = (ctx.view.accusations || []).some(
+      (a) => a.playerId === ctx.trustedSeer && ctx.knownWolves.has(a.targetId)
+    );
+    const seerNamedWolf = (ctx.seerResults.get(ctx.trustedSeer)?.namedWolf || 0) > 0;
     if (
       me.role === 'werewolf' &&
       !me.claim &&
       ctx.seerClaimants.length === 1 &&
-      rng() < 0.34 &&
-      (ctx.seerResults.get(ctx.seerClaimants[0].playerId)?.namedWolf || 0) === 0 &&
-      ctx.day >= 1
+      seerNamedWolf &&
+      (seerAccusedUs || (ctx.votesAgainst.get(me.id) || 0) > 0) &&
+      rng() < 0.6
     ) {
       const rival = ctx.seerClaimants[0];
+      const fallback = ctx.livingOthers.find((p) => p.id !== rival.playerId && !ctx.knownWolves.has(p.id));
       steps.push({ type: 'claim', role: 'seer' });
       steps.push({ type: 'chat', text: say(ctx, 'contend', ctx.nameOf(rival.playerId)) });
+      if (fallback) steps.push({ type: 'clear', targetId: fallback.id });
       return steps;
+    }
+
+    // A wolf whose packmate is being voted out backs their claim instead — the
+    // accusation has to land on someone else, never on the claimant.
+    if (me.role === 'werewolf' && !me.claim && ctx.seerClaimants.length === 1) {
+      const rival = ctx.seerClaimants[0];
+      const packmateUnderFire = (ctx.view.accusations || []).some(
+        (a) => a.playerId === rival.playerId && ctx.knownWolves.has(a.targetId)
+      );
+      const scapegoat = [...ctx.livingOthers]
+        .filter((p) => p.id !== rival.playerId && !ctx.knownWolves.has(p.id))
+        .sort((a, b) => (scores.get(b.id) || 0) - (scores.get(a.id) || 0))[0];
+      if (packmateUnderFire && scapegoat && rng() < 0.6) {
+        steps.push({ type: 'chat', text: say(ctx, 'vouch', ctx.nameOf(rival.playerId)) });
+        steps.push({ type: 'accuse', targetId: scapegoat.id, text: say(ctx, 'accuse', scapegoat.name) });
+        return steps;
+      }
     }
 
     // Answer an accusation aimed at you.
@@ -799,9 +831,9 @@ function planFor(view) {
       : [];
 
     if (me.role === 'werewolf') {
-      if (roll < 0.55 && suspects.length) {
+      if (roll < 0.85 && suspects.length) {
         steps.push({ type: 'accuse', targetId: suspects[0].p.id, text: say(ctx, 'accuse', suspects[0].p.name) });
-      } else if (roll < 0.75) {
+      } else {
         steps.push({ type: 'chat', text: say(ctx, 'wolfDeflect') });
       }
     } else {
@@ -879,10 +911,13 @@ class BotController {
   thinkDelay() {
     const game = this.game;
     const duration = (game.phaseDuration || 10) * 1000;
-    if (game.phase === 'vote') return Math.min(2500, duration * 0.15);
-    if (game.phase === 'discuss') return Math.min(3200, duration * 0.12);
-    if (game.phase === 'dawn') return Math.min(1500, duration * 0.2);
-    return Math.min(1200, duration * 0.1);
+    // Never spend more than a small slice of the phase thinking, however fast
+    // the table is running: a 2s vote cannot absorb a 300ms pause plus jitter.
+    const cap = Math.max(80, duration * 0.3);
+    if (game.phase === 'vote') return Math.min(2500, duration * 0.15, cap);
+    if (game.phase === 'discuss') return Math.min(3200, duration * 0.12, cap);
+    if (game.phase === 'dawn') return Math.min(1500, duration * 0.2, cap);
+    return Math.min(1200, duration * 0.1, cap);
   }
 
   /**
@@ -895,7 +930,7 @@ class BotController {
     // Start after the thinking time that has already elapsed in this phase.
     const elapsed = now - this.phaseStartedAt;
     const startAt = now + Math.max(200, this.thinkDelay() - elapsed);
-    const window = Math.max(600, duration * 0.55);
+    const window = Math.max(300, duration * 0.55);
     const spacing = Math.min(1400, Math.max(250, window / Math.max(1, steps.length)));
     steps.forEach((step, i) => {
       this.queue.push({
@@ -937,7 +972,41 @@ class BotController {
       }
     }
 
-    // 2. Plan for bots that have had their thinking time and are still undecided.
+    // 2. Deadline guard. Ballots are deliberately held back so bots can react
+    //    to the wagon, but a ballot that misses the deadline is a lost vote —
+    //    and enough of those turn every day into a tie. Whatever is still
+    //    uncast with the clock nearly out gets cast now.
+    if (game.phase === 'vote' && typeof game.remainingMs === 'function') {
+      const remaining = game.remainingMs();
+      // Proportional, not a fixed number of milliseconds: a fast table's vote
+      // is only a few seconds long, and a flat 2s window would swallow it.
+      const voteLength = (game.phaseDuration || 10) * 1000;
+      const late = remaining !== null && remaining < Math.max(400, voteLength * 0.2);
+      // Ballots still queued for a moment that will never arrive are pulled
+      // forward rather than dropped.
+      if (late) {
+        const ballots = this.queue.filter((item) => item.step.type === 'ballot' && item.phaseKey === this.phaseKey);
+        for (const item of ballots) {
+          item.at = now;
+        }
+        this.queue.sort((a, b) => a.at - b.at);
+        while (this.queue.length && this.queue[0].at <= now) {
+          const { playerId, step } = this.queue.shift();
+          this.apply(playerId, step);
+        }
+        // Anything still without a ballot votes now. Outside this window the
+        // stagger above is left alone, so the wagon can still form.
+        for (const bot of game.bots) {
+          if (!bot.alive || bot.vote) continue;
+          const steps = decideVote(game.viewFor(bot.id));
+          const ballot = steps.find((s) => s.type === 'vote');
+          const targetId = ballot ? ballot.targetId : 'skip';
+          if (targetId === 'skip' || game.players.get(targetId)?.alive) game.castVote(bot.id, targetId);
+        }
+      }
+    }
+
+    // 3. Plan for bots that have had their thinking time and are still undecided.
     if (now - this.phaseStartedAt < this.thinkDelay()) return;
 
     for (const bot of game.bots) {
@@ -983,8 +1052,11 @@ class BotController {
     // Spread ballots across the window: early voters commit on their read,
     // later voters get to react to the wagon. This is what stops every vote
     // from being a simultaneous tie.
-    const wait = Math.max(400, remaining * (0.18 + Math.random() * 0.72));
-    return Math.min(wait, Math.max(400, remaining - 600));
+    // Never plan a ballot for the last moments of the phase: the loop that
+    // drives the controller may not tick again before the deadline.
+    const latest = Math.max(200, remaining * 0.72);
+    const wait = Math.max(200, remaining * (0.12 + Math.random() * 0.6));
+    return Math.min(wait, latest);
   }
 
   apply(playerId, step) {

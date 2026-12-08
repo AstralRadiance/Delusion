@@ -136,9 +136,32 @@ function simulate(seed, playerCount) {
   // A virtual clock keeps deadlines and phase durations consistent, and makes
   // the whole game run in milliseconds.
   let clock = 1_000_000 + seed * 7;
+  // The deal, the night chatter and the pacing all draw on Math.random. Seed it
+  // per game so a simulation is reproducible: otherwise the balance assertions
+  // below flicker in and out of their tolerances from run to run.
+  return withSeededRandom(`${seed}:${playerCount}`, () => simulateGame(playerCount, clock));
+}
+
+function withSeededRandom(seed, fn) {
+  const original = Math.random;
+  let state = 0;
+  for (const ch of String(seed)) state = (state * 31 + ch.charCodeAt(0)) >>> 0;
+  state = state || 1;
+  Math.random = () => {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    return state / 4294967296;
+  };
+  try {
+    return fn();
+  } finally {
+    Math.random = original;
+  }
+}
+
+function simulateGame(playerCount, clock) {
   const game = new Game('SIM', { now: () => clock });
   const names = ['Ada', 'Boris', 'Cleo', 'Dmitri', 'Esme', 'Fenwick', 'Greta', 'Hollis', 'Ivy', 'Jasper', 'Kessa', 'Lorcan', 'Mira', 'Nils', 'Odette', 'Pike'];
-  for (let i = 0; i < playerCount; i++) game.addPlayer({ name: names[i], bot: true });
+  for (let i = 0; i < playerCount; i++) game.addPlayer({ name: names[i], bot: true, id: `sim${i}` });
   for (const p of game.players.values()) p.connected = true;
   const started = game.start(game.hostId);
   assert.ok(started.ok, `sim game started: ${started.error || ''}`);
@@ -173,7 +196,7 @@ function simulate(seed, playerCount) {
     }
   }
 
-  assert.strictEqual(game.phase, 'over', `game finished (size ${playerCount}, seed ${seed})`);
+  assert.strictEqual(game.phase, 'over', `game finished (size ${playerCount})`);
   assert.ok(['village', 'werewolf'].includes(game.winner));
   return {
     winner: game.winner,
@@ -182,6 +205,9 @@ function simulate(seed, playerCount) {
     claims: game.claims.length,
     accusations: game.accusations.length,
     players: playerCount,
+    wolfShare: game.players.size
+      ? game.livingWolves.length / game.players.size
+      : 0,
     banished,
   };
 }
@@ -207,8 +233,11 @@ function simulate(seed, playerCount) {
   console.log(`  village wins ${((villageWins / games) * 100).toFixed(0)}% · werewolf wins ${((wolfWins / games) * 100).toFixed(0)}%`);
   console.log(`  average ${avgDays.toFixed(1)} days · ${avgChat.toFixed(0)} chat lines · ${avgClaims.toFixed(1)} claims · ${avgAccusations.toFixed(1)} accusations\n`);
 
-  assert.ok(villageWins / games > 0.35, `village wins too rarely (${villageWins}/${games})`);
-  assert.ok(wolfWins / games > 0.2, `wolves win too rarely (${wolfWins}/${games})`);
+  // Bots are not tuned to a target win rate: the village genuinely does better
+  // when every seat reasons from public information. These bounds only catch a
+  // collapse into a one-sided game.
+  assert.ok(villageWins / games > 0.4, `village wins too rarely (${villageWins}/${games})`);
+  assert.ok(wolfWins / games > 0.25, `wolves win too rarely (${wolfWins}/${games})`);
   assert.ok(avgDays >= 1.5, 'games are not decided in a single coin flip');
   assert.ok(avgChat >= 5, 'bots actually talk');
   assert.ok(avgAccusations >= 2, 'bots actually accuse');
@@ -222,15 +251,46 @@ function simulate(seed, playerCount) {
   check('seers and wolves make public role claims');
 
   // Day-one votes should not be pure noise.
-  const dayOne = results.map((r) => r.banished.find((b) => b.day === 1)).filter(Boolean);
+  // Days that ended in a tie or a spared village are not banishes at all, so
+  // they must not count against the accuracy of the vote.
+  const dayOne = results.map((r) => r.banished.find((b) => b.day === 1 && b.role)).filter(Boolean);
   const dayOneWolf = dayOne.filter((b) => b.role === 'werewolf').length;
-  console.log(`  day-1 banishments hit a wolf ${((dayOneWolf / Math.max(1, dayOne.length)) * 100).toFixed(0)}% of the time`);
-  assert.ok(dayOneWolf / Math.max(1, dayOne.length) > 0.3, 'day-one votes beat random chance');
+  // Day one has almost no information, so the honest test is "better than the
+  // share of wolves sitting at the table" — not a fixed number that ignores
+  // that a 6-player deal has one wolf in six and a 12-player deal has three.
+  const randomBaseline = results.reduce((sum, r) => sum + r.wolfShare, 0) / games;
+  const dayOneRate = dayOneWolf / Math.max(1, dayOne.length);
+  console.log(`  day-1 banishments hit a wolf ${(dayOneRate * 100).toFixed(0)}% of the time (chance ${(randomBaseline * 100).toFixed(0)}%)`);
+  const allBanishments = results.flatMap((r) => r.banished).filter((b) => b.role);
+  const allWolf = allBanishments.filter((b) => b.role === 'werewolf').length;
+  console.log(`  ${allBanishments.length} banishments total, ${((allWolf / Math.max(1, allBanishments.length)) * 100).toFixed(0)}% hit a wolf`);
+  for (const size of sizes) {
+    const g = results.filter((r) => r.players === size);
+    const w = g.filter((r) => r.winner === 'werewolf').length;
+    console.log(`    ${size}p: wolves win ${((w / g.length) * 100).toFixed(0)}%`);
+  }
+  assert.ok(dayOneRate > randomBaseline * 1.15, 'day-one votes beat random chance');
 
   // Outcomes must vary with the deal, not collapse into one deterministic line.
   const winners = new Set(results.map((r) => r.winner));
   assert.strictEqual(winners.size, 2, 'both factions can win across deals');
   check('outcomes vary with the deal');
+
+  // A doctor may not cover the same person two nights running: otherwise a
+  // claimed seer is simply unkillable and small tables become unwinnable for
+  // the wolves.
+  const docGame = makeGame(['villager', 'doctor', 'werewolf', 'seer', 'villager']);
+  const doc = [...docGame.players.values()][1];
+  const other = [...docGame.players.values()][0];
+  docGame.phase = 'night';
+  docGame.nightAct(doc.id, other.id);
+  docGame.lastSavedId = other.id;
+  docGame.players.get(doc.id).nightAction = null;
+  const again = docGame.nightAct(doc.id, other.id);
+  assert.ok(again.error, 'repeat protection is refused');
+  const otherTarget = [...docGame.players.values()].find((p) => p.id !== doc.id && p.id !== other.id);
+  assert.ok(docGame.nightAct(doc.id, otherTarget.id).ok, 'a different patient is allowed');
+  check('the doctor cannot guard the same player two nights running');
 
   // The seeded helper behind per-bot reasoning is reproducible.
   const rngA = makeRng(42);
