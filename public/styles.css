@@ -2911,3 +2911,16 @@ body[data-phase="vote"] .phase-badge {
     animation: none;
   }
 }
+
+/* The host's tab is the server in the browser build: say so plainly. */
+.hint--host {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(255, 184, 77, 0.28);
+  background: rgba(255, 184, 77, 0.08);
+  color: #ffd9a3;
+  font-size: 0.78rem;
+}

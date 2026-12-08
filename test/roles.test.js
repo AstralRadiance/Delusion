@@ -293,4 +293,35 @@ check('every winner is reachable and recorded consistently', () => {
   }
 });
 
+check('the aftermath board reveals every role, and only then', () => {
+  const game = new Game('T');
+  for (const name of ['Ada', 'Bo', 'Cy', 'Di', 'Eve']) game.addPlayer({ name });
+  assert.ok(game.start(game.hostId).ok);
+
+  // During play the public board leaks nothing.
+  const watcher = game.spectatorView();
+  assert.strictEqual(
+    watcher.players.filter((p) => p.role).length,
+    0,
+    'no role is public while the game is running'
+  );
+
+  // Play it out.
+  for (const p of game.players.values()) p.alive = false;
+  const survivor = [...game.players.values()][0];
+  survivor.alive = true;
+  game.checkWin();
+
+  const aftermath = game.aftermathView();
+  assert.strictEqual(aftermath.phase, 'over');
+  assert.ok(
+    aftermath.players.every((p) => p.role),
+    'every seat has a role once the game is over'
+  );
+  assert.ok(aftermath.recap, 'the recap rides along with the reveal');
+  assert.ok(aftermath.aftermath, 'the view says what it is');
+  assert.strictEqual(aftermath.you, null, 'there is no "you" on a shared board');
+});
+
+
 console.log(`\n${count} role and recap checks passed.`);
