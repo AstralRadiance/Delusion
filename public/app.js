@@ -420,13 +420,20 @@
             <h1 class="game__title">Make your introductions.</h1>
           </div>
           <div class="code-block">
-            <span class="code-block__label">Lobby code</span>
+            ${
+              S.localMode
+                ? `<span class="code-block__label">Table</span>
+            <div class="code-block__value">
+              <strong>Solo</strong>
+            </div>`
+                : `<span class="code-block__label">Lobby code</span>
             <div class="code-block__value">
               <strong id="lobbyCode">${esc(view.code)}</strong>
               <button class="icon-btn" data-act="copy-code" type="button" title="Copy code" aria-label="Copy code">
                 <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2.5" stroke="currentColor" stroke-width="1.7"/><path d="M15 6.5A2.5 2.5 0 0 0 12.5 4H6a2 2 0 0 0-2 2v6.5A2.5 2.5 0 0 0 6.5 15" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
               </button>
-            </div>
+            </div>`
+            }
             ${
               // A static host has no shared lobby to invite anyone to.
               S.localMode
@@ -1055,6 +1062,13 @@
 
   socket.on('disconnect', () => {
     S.connected = false;
+  });
+
+  socket.on('mode', (mode) => {
+    if (mode && typeof mode.local === 'boolean') {
+      S.localMode = mode.local;
+      if (S.view) render();
+    }
   });
 
   socket.on('state', (view) => {
