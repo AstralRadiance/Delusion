@@ -94,6 +94,14 @@ function type(page, sel, value) {
     assert.ok(index.includes('client/runtime.js'), 'static index loads the local runtime');
     assert.ok(!index.includes('/socket.io/socket.io.js'), 'static index does not need a socket server');
     assert.ok(index.includes('href="styles.css"'), 'relative asset paths for project pages');
+    // Every asset has to be relative. An absolute path only works on a project
+    // page because GitHub serves 404.html, so one missing file would silently
+    // swap the game for an error page instead of failing loudly.
+    const absoluteAssets = [...index.matchAll(/(?:src|href)="(\/[^"]*)"/g)]
+      .map((m) => m[1])
+      .filter((path) => !path.startsWith('//'));
+    assert.deepStrictEqual(absoluteAssets, [], `static index uses only relative assets: ${absoluteAssets}`);
+    console.log('✓ every asset path is relative');
     const engineBundle = serve(ORIGIN + 'client/delusion-engine.js');
     assert.ok(engineBundle.ok && engineBundle.body.includes('BotController'), 'engine bundled into the worker');
     assert.ok(fs.existsSync(path.join(DIST, '.nojekyll')), '.nojekyll present for GitHub Pages');
@@ -117,6 +125,8 @@ function type(page, sel, value) {
     assert.strictEqual(page.doc.querySelectorAll('.tag--bot').length, 4, 'four bots badged');
     assert.match(text(page), /4 bots/);
     console.log('✓ solo quick-play seats a human plus four bots');
+    assert.ok(!page.doc.querySelector('[data-act="copy-link"]'), 'no invite link on a solo table');
+    assert.match(text(page), /no invite needed/i);
 
     const startBtn = page.doc.querySelector('[data-act="start"]');
     assert.ok(startBtn && !startBtn.disabled, 'deal button enabled');

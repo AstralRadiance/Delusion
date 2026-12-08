@@ -12,6 +12,9 @@
 
   const S = {
     session: loadSession(),
+    // The static build flips this on: a table with no server has no lobby to
+    // invite anyone to, so invite affordances are hidden.
+    localMode: false,
     view: null,
     drafts: {},
     ready: false,
@@ -412,7 +415,12 @@
                 <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2.5" stroke="currentColor" stroke-width="1.7"/><path d="M15 6.5A2.5 2.5 0 0 0 12.5 4H6a2 2 0 0 0-2 2v6.5A2.5 2.5 0 0 0 6.5 15" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
               </button>
             </div>
-            <button class="btn btn--ghost btn--xs" data-act="copy-link" type="button">Copy invite link</button>
+            ${
+              // A static host has no shared lobby to invite anyone to.
+              S.localMode
+                ? '<span class="hint">Solo table — no invite needed</span>'
+                : '<button class="btn btn--ghost btn--xs" data-act="copy-link" type="button">Copy invite link</button>'
+            }
           </div>
         </div>
 

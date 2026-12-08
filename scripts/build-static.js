@@ -104,9 +104,10 @@ function buildIndex() {
     )
     .replace(
       /<script src="\/app\.js"><\/script>/,
-      '<script src="/client/entry.js"></script>\n    <script src="/app.js"></script>'
+      '<script src="client/entry.js"></script>\n    <script src="app.js"></script>'
     )
     // Absolute paths break project pages (/Delusion/...).
+    .replace('href="/" id="brand"', 'href="./" id="brand"')
     .replace('href="/favicon.svg"', 'href="favicon.svg"')
     .replace('href="/styles.css"', 'href="styles.css"')
     // Tell search engines this is the standalone build.
@@ -136,6 +137,9 @@ function buildApp() {
     return io();
   })();`
   );
+
+  // The static build has no lobby to invite anyone to.
+  app = app.replace('    localMode: false,', '    localMode: true,');
 
   // Local mode never fires a socket 'connect' event, so adopt the local seat
   // explicitly: the page always resumes the engine's single human player.
