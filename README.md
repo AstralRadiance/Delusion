@@ -12,7 +12,7 @@ Play with friends online, or fill the table with reasoning bots and play alone.
 npm install
 npm start            # http://localhost:3000
 npm run dev          # same, restarting on file changes
-npm test             # all four suites (bots, engine, UI, static build)
+npm test             # all five suites (bots, engine, UI, persistence, static build)
 ```
 
 ### Play alone
@@ -48,6 +48,45 @@ players are seated.
 
 `PORT` picks the port. `DELUSION_SPEED=60` compresses every phase timer, which is
 handy for demos and is what the test suite uses.
+
+## Keeping games alive (Supabase)
+
+By default games live in memory: fast, zero setup, and every table is lost when
+the process restarts. Set two environment variables and live games are written
+to Supabase Postgres instead, so a redeploy no longer kills the lobby somebody
+just created.
+
+```bash
+SUPABASE_URL=https://YOURPROJECT.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=...      # server only — see below
+PORT=3000 npm start
+```
+
+On boot the server adopts every unexpired game from the database; players come
+back with the session already in their browser (`lobby:resume`), and the phase
+clock picks up where it left off. `GET /api/persistence` reports whether
+persistence is on and how it is doing; `REQUIRE_PERSISTENCE=1` makes the server
+refuse to start without credentials, which is what you want in production.
+
+```
+server/store.js     snapshot write-through: coalesced saves, hydrate on boot
+delusion_games      one row per table: phase, seat count, jsonb snapshot
+delusion_open_lobbies  public view for lobby discovery (no roles, no tokens)
+delusion_server_state  heartbeat: which instance is alive and how many tables
+```
+
+Two things matter about the design:
+
+- **The socket server is still the only authority.** The database is written to
+  and read on boot; moves never travel through it. Synchronisation, secrecy and
+  the phase clock stay in one place.
+- **Snapshots hold every seat's secret role**, so both tables have row level
+  security on with no policies and only the service-role key is used. That key
+  must never reach the browser. The only public surface is the
+  `delusion_open_lobbies` view, which exposes code, phase and player count.
+
+With no credentials the store is a no-op: no network calls, no startup delay,
+and `npm test` needs nothing configured.
 
 ## Roles (v0.1)
 
@@ -144,12 +183,13 @@ every living player has voted.
 server/game.js      authoritative state: roles, phases, votes, claims, per-player views
 server/bots.js      bot reasoning: evidence model, dialogue, decisions, controller
 server/index.js     Express + Socket.IO host: lobbies, clock, presence, cleanup
+server/store.js     durable snapshots to Supabase, hydrate on boot (optional)
 public/             index.html, styles.css, app.js — the client (no build step)
 client/runtime.js   local transport: runs the engine in the page for the static build
 client/entry.js     picks the backend for the hosted build
 scripts/build-static.js
                     bundles the engine into dist/ for GitHub Pages
-test/               bots · engine (real sockets) · ui (jsdom) · static build
+test/               bots · engine (real sockets) · ui (jsdom) · persistence · static
 ```
 
 The server never sends anyone a role they have not earned: `viewFor(playerId)` filters

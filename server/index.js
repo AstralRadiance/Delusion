@@ -6,6 +6,7 @@ const express = require('express');
 const { Server } = require('socket.io');
 const { Game, MAX_PLAYERS } = require('./game');
 const { BotController, BOT_NAMES } = require('./bots');
+const { createStore, hydrateGame } = require('./store');
 
 const app = express();
 const server = http.createServer(app);
@@ -16,6 +17,11 @@ const io = new Server(server, {
 const PORT = process.env.PORT || 3000;
 const games = new Map();
 const controllers = new Map(); // code -> BotController
+
+// Durable snapshots so a restart does not erase every waiting table. With no
+// Supabase credentials this is a no-op and the server behaves as it always did.
+const store = createStore();
+const INSTANCE = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 function makeCode() {
@@ -46,6 +52,10 @@ app.get('/api/stats', (_req, res) => {
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, uptime: process.uptime() });
+});
+
+app.get('/api/persistence', (_req, res) => {
+  res.json({ enabled: store.enabled, ...store.stats() });
 });
 
 app.use((req, res, next) => {
@@ -117,6 +127,15 @@ function broadcast(game) {
     connected: game.connectedPlayers.length,
     phase: game.phase,
   });
+  persist(game);
+}
+
+/**
+ * Record that a game changed. The store coalesces these, so it is safe to call
+ * from every handler and from the clock loop.
+ */
+function persist(game) {
+  if (store.enabled && game) store.track(game);
 }
 
 function sessionFor(socket, game, player) {
@@ -329,19 +348,50 @@ io.on('connection', (socket) => {
 const humanConnections = (game) =>
   [...game.players.values()].filter((p) => !p.bot && p.connected).length;
 
+const RESTORE_GRACE_MS = 1000 * 60 * 10;
+
+function drop(code) {
+  games.delete(code);
+  controllers.delete(code);
+  store.forget(code);
+}
+
+/** Adopt tables that were live when the process last stopped. */
+async function restore() {
+  if (!store.enabled) return { restored: 0 };
+  const rows = await store.loadAll();
+  let restored = 0;
+  for (const row of rows) {
+    if (!row || !row.snapshot || games.has(row.code)) continue;
+    try {
+      const game = hydrateGame(row.snapshot, { Game });
+      // A finished game with nobody connected is not worth adopting.
+      if (game.phase === 'over') continue;
+      const age = Date.now() - new Date(row.updated_at || 0).getTime();
+      if (game.phase === 'lobby' && age > 1000 * 60 * 60 * 6) continue;
+      // Everyone is disconnected at hydration time. Without a grace window the
+      // empty-lobby reaper would delete the whole table on its next pass.
+      game.restoredAt = Date.now();
+      games.set(game.code, game);
+      if (game.bots.length) controllerFor(game);
+      restored += 1;
+    } catch (err) {
+      console.log(`[store] could not restore ${row.code}: ${err.message}`);
+    }
+  }
+  if (restored) console.log(`[store] restored ${restored} game(s) from Supabase`);
+  return { restored };
+}
+
 function maybeReap(game) {
   if (humanConnections(game) > 0) return;
   // Emptied lobbies go away immediately; abandoned games linger briefly for reconnects.
   if (game.phase === 'lobby') {
-    games.delete(game.code);
-    controllers.delete(game.code);
+    drop(game.code);
     return;
   }
   setTimeout(() => {
-    if (humanConnections(game) === 0) {
-      games.delete(game.code);
-      controllers.delete(game.code);
-    }
+    if (humanConnections(game) === 0) drop(game.code);
   }, 1000 * 60 * 5).unref?.();
 }
 
@@ -377,18 +427,40 @@ setInterval(() => {
 
 setInterval(() => {
   for (const game of games.values()) {
-    if (humanConnections(game) === 0 && game.phase === 'lobby') {
-      games.delete(game.code);
-      controllers.delete(game.code);
+    // A lobby restored from a snapshot has nobody connected yet; give players
+    // the same reconnect window a refresh would get.
+    const warmingUp = game.restoredAt && Date.now() - game.restoredAt < RESTORE_GRACE_MS;
+    if (!warmingUp && humanConnections(game) === 0 && game.phase === 'lobby') {
+      drop(game.code);
       continue;
     }
     if (game.sweep()) broadcast(game);
   }
 }, 15_000).unref?.();
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Delusion is listening on http://0.0.0.0:${PORT}`);
-  console.log(`Max players per lobby: ${MAX_PLAYERS}`);
-});
+async function boot() {
+  const { restored } = await restore();
 
-module.exports = { app, server, games };
+  // Tell the database this instance is alive, and how many tables it holds.
+  const beat = () => {
+    if (!store.enabled) return;
+    store.heartbeat({ instance: INSTANCE, games: games.size }).catch(() => {});
+    store.flush().catch(() => {});
+  };
+  setInterval(beat, 20_000).unref?.();
+  beat();
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Delusion is listening on http://0.0.0.0:${PORT}`);
+    console.log(`Max players per lobby: ${MAX_PLAYERS}`);
+    console.log(
+      store.enabled
+        ? `Persistence: Supabase (${restored} game(s) restored)`
+        : 'Persistence: memory only (set SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY to keep games across restarts)'
+    );
+  });
+}
+
+boot();
+
+module.exports = { app, server, games, store, restore, boot };
