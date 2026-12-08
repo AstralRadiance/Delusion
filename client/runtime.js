@@ -85,10 +85,14 @@
         if (!controller) controller = new Engine.BotController(game);
         const wasBusy = controller.busy;
         const phaseBefore = game.phase;
+        const chatBefore = game.chat.length;
         controller.tick(clock());
         if (game.phase !== phaseBefore) changed = true;
         if (controller.busy && !wasBusy) changed = true;
         if (controller.busy && game.phase === 'vote') changed = true;
+        // A bot speaking is a visible change even when nothing else moved:
+        // without this the line sits unseen until the next phase.
+        if (game.chat.length !== chatBefore) changed = true;
       }
       if (changed) broadcast();
     }, 250);
@@ -201,6 +205,12 @@
           }
           case 'lobby:leave': {
             newRoom();
+            return { ok: true };
+          }
+          case 'game:keepTalking': {
+            const result = game.keepTalking(me.id);
+            if (result.error) return { ok: false, error: result.error };
+            broadcast();
             return { ok: true };
           }
           case 'game:skip': {

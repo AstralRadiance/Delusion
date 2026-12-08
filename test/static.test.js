@@ -115,6 +115,48 @@ function type(page, sel, value) {
     await until(() => /local/.test(text(page)) || page.doc.querySelector('#liveStatsText'), 'stats wired');
     console.log('✓ page boots with the engine running locally (no server)');
 
+    /* ---- the countdown actually counts ---- */
+    // The timer used to freeze: it read the "now" value baked into the last
+    // view, so it never advanced between updates.
+    {
+      const waiting = await openPage('timer');
+      await until(() => waiting.doc.querySelector('.quickplay'), 'home for timer check');
+      type(waiting, '#homeName', 'Timer Check');
+      click(waiting, '.quickplay');
+      await until(() => waiting.doc.querySelectorAll('.seat').length >= 5, 'timer table seated');
+      click(waiting, '[data-act="start"]');
+      await until(() => waiting.doc.querySelector('#timerValue'), 'timer visible');
+      // Read within a single phase: at ?speed=10 the deal phase lasts only a
+      // couple of seconds, so wait for the long night before measuring.
+      const read = () => Number(waiting.doc.querySelector('#timerValue').textContent);
+      const phase = () => waiting.doc.querySelector('.phase-badge')?.textContent.trim();
+      const startedAt = Date.now();
+      // Watch one phase for a couple of seconds and take the first and last
+      // reading of it. At this speed a phase can be short, so sample often.
+      const wait = Math.max(0, 2600 - (Date.now() - startedAt));
+      const samples = [];
+      for (let t = 0; t <= wait; t += 200) {
+        samples.push({ phase: phase(), value: read() });
+        await sleep(200);
+      }
+      const byPhase = samples.reduce((acc, s) => {
+        if (!acc.has(s.phase)) acc.set(s.phase, []);
+        acc.get(s.phase).push(s.value);
+        return acc;
+      }, new Map());
+      const [name, values] = [...byPhase.entries()]
+        .filter(([, v]) => v.length >= 3)
+        .sort((a, b) => b[1].length - a[1].length)[0] || [null, null];
+      assert.ok(name, 'sampled one phase more than once');
+      const first = values[0];
+      const last = values[values.length - 1];
+      assert.ok(last < first, `countdown moves within ${name} (${first} -> ${last})`);
+      // It has to move, and it must not jump a whole phase in a fraction of a
+      // second — the signature of reading the frozen "now" in the last view.
+      assert.ok(first - last <= 45, `countdown does not jump the phase length (${first} -> ${last})`);
+      console.log(`✓ the phase countdown ticks down (${first}s → ${last}s in ${name})`);
+    }
+
     /* ---- one click into a bot table ---- */
     type(page, '#homeName', 'Solo Player');
     click(page, '.quickplay');
@@ -178,6 +220,20 @@ function type(page, sel, value) {
     // The bots must have actually spoken and reasoned.
     assert.strictEqual(page.doc.querySelectorAll('.chat-msg').length > 0, true, 'bots talk');
     console.log('✓ bots contributed chat during the solo game');
+
+    // And the talk should look like a conversation rather than a roll call:
+    // lines addressed to another player by name.
+    const chatMsgs = [...page.doc.querySelectorAll('.chat-msg')].map((el) => ({
+      who: el.querySelector('.chat-msg__who')?.textContent.trim() || '',
+      text: el.querySelector('.chat-msg__text')?.textContent || '',
+    }));
+    // At ?speed=10 a phase is a second or two, so this only checks that the
+    // table is talking at all and in more than one voice. The substance of the
+    // conversation is covered by the bot suite on a full-length clock.
+    assert.ok(chatMsgs.length >= 2, `the table actually talks (${chatMsgs.length} lines)`);
+    const speakers = new Set(chatMsgs.map((m) => m.who));
+    assert.ok(speakers.size >= 2, `more than one voice (${[...speakers].join(', ')})`);
+    console.log(`✓ conversation flows in the static build (${chatMsgs.length} lines, ${speakers.size} voices)`);
 
     /* ---- rematch works locally too ---- */
     const rematch = page.doc.querySelector('[data-act="rematch"]');

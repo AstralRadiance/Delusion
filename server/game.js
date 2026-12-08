@@ -23,6 +23,13 @@ const PHASE_LENGTHS = {
   verdict: seconds(10),
 };
 
+// A short beat after the last night action lands, so players can see their
+// choice register before dawn breaks.
+const NIGHT_GRACE_MS = 1200;
+// The deadline is a backstop for a table where everybody has voted; 3s lets
+// the last ballot register on screen before the verdict lands.
+const VOTE_GRACE_MS = 3000;
+
 const ROLES = {
   villager: {
     id: 'villager',
@@ -135,12 +142,20 @@ class Game {
     this.settings = { maxPlayers: MAX_PLAYERS, ...suggestedRoles(0) };
     this.customRoles = false;
     this.chat = [];
+    // How much chat each seat has already been shown. The server only pushes a
+    // new view when the board visibly changed, so a bot's line arriving in a
+    // quiet discussion has to count as a change.
+    this.chatSeen = new Map();
+    this.phaseExtended = false;
     this.claims = [];
     this.accusations = [];
     this.history = [];
     this.lastNight = null;
     this.lastSavedId = null;
     this.lastVerdict = null;
+    this.nightSettledAt = null;
+    this.voteSettledAt = null;
+    this.phaseExtended = false;
     this.log = [];
     this.tick = this.tick.bind(this);
   }
@@ -382,10 +397,12 @@ class Game {
     this.phaseEndsAt = length ? this.now() + length * 1000 : null;
 
     if (phase === 'night') {
+      this.nightSettledAt = null;
       for (const p of this.players.values()) p.nightAction = null;
       this.pushLog(`Night ${this.day} falls over the village.`, 'night');
     }
     if (phase === 'vote') {
+      this.voteSettledAt = null;
       for (const p of this.players.values()) p.vote = null;
     }
   }
@@ -398,12 +415,17 @@ class Game {
     const base = PHASE_LENGTHS[phase] || 0;
     if (!base) return 0;
     const humans = this.humanPlayers.length;
-    if (humans <= 1) {
-      return Math.round(base * (phase === 'discuss' ? 0.45 : phase === 'vote' ? 0.6 : 1));
+
+    // A solo table is a conversation, not a waiting room. The discussion needs
+    // long enough for the bots to open, answer the human and make a case —
+    // roughly four to six exchanges. It also grows once the human has spoken,
+    // so being talked over is impossible.
+    if (phase === 'discuss') {
+      if (humans <= 1) return this.phaseExtended ? 45 : 25;
+      return this.players.size <= 6 ? Math.round(base * 0.7) : base;
     }
-    if (this.players.size <= 6) {
-      return Math.round(base * (phase === 'discuss' ? 0.7 : 1));
-    }
+
+    if (humans <= 1) return Math.round(base * (phase === 'vote' ? 0.6 : 1));
     return base;
   }
 
@@ -412,14 +434,57 @@ class Game {
     return this.phaseEndsAt ? Math.max(0, this.phaseEndsAt - now) : null;
   }
 
-  /** Called by the server clock. */
+  /** True when this seat has not yet been shown the current chat. */
+  hasUnseenChat(playerId) {
+    return (this.chatSeen.get(playerId) || 0) < this.chat.length;
+  }
+
+  /**
+   * Called by whatever drives the clock. Returns true when the phase advanced:
+   * the caller uses that to push a fresh view to every player.
+   */
   tick(now = this.now()) {
     if (this.phase === 'lobby' || this.phase === 'over') return false;
     if (this.phaseEndsAt && now >= this.phaseEndsAt) {
+      this.nightSettledAt = null;
+      this.voteSettledAt = null;
       this.advance();
       return true;
     }
+    if (this.settleNight(now)) return true;
+    if (this.settleVote(now)) return true;
     return false;
+  }
+
+  /**
+   * Start this phase over with a fresh clock. Used when a human speaks late in
+   * a discussion: the conversation keeps going instead of the timer cutting
+   * somebody off mid-sentence. Capped so the table can never be held hostage.
+   */
+  extendPhase(extraMs = 0, capMs = 45000) {
+    if (!this.phaseEndsAt) return false;
+    const lengthMs = (this.phaseDuration || 0) * 1000;
+    if (extraMs <= 0 || lengthMs <= 0) return false;
+    const nextMs = Math.min(capMs, lengthMs + extraMs);
+    if (nextMs <= lengthMs) return false;
+    this.phaseDuration = Math.round(nextMs / 1000);
+    this.phaseEndsAt = this.now() + nextMs;
+    this.phaseExtended = true;
+    return true;
+  }
+
+  /**
+   * "Keep talking." Any seated player may ask for more discussion time — that
+   * is the point of it — while cutting a phase short stays a host privilege.
+   */
+  keepTalking(byId) {
+    if (this.phase !== 'discuss') return { error: 'There is nothing to extend.' };
+    const player = this.players.get(byId);
+    if (!player || !player.alive) return { error: 'The dead cannot ask for the floor.' };
+    if (this.phaseExtended) return { error: 'The table already gave you extra time.' };
+    this.extendPhase(20000);
+    this.pushLog(`${player.name} asked for more time.`, 'info');
+    return { ok: true };
   }
 
   skip(byId) {
@@ -501,6 +566,39 @@ class Game {
     );
     if (!actors.length) return true;
     return actors.every((p) => p.nightAction);
+  }
+
+  /**
+   * Wait for night actors only as long as they need, then move on. Sitting out
+   * a 40-second night because nobody else had an action is the most common
+   * complaint about the pacing.
+   */
+  /** The same courtesy for the vote: once every living ballot is in, tally it. */
+  settleVote(now) {
+    if (this.phase !== 'vote' || !this.phaseEndsAt) return false;
+    const everyVote = this.living.every((p) => p.vote);
+    if (!everyVote) return false;
+    if (!this.voteSettledAt) {
+      this.voteSettledAt = now + VOTE_GRACE_MS;
+      return false;
+    }
+    if (now < this.voteSettledAt) return false;
+    this.voteSettledAt = null;
+    this.advance();
+    return true;
+  }
+
+  settleNight(now) {
+    if (this.phase !== 'night' || !this.phaseEndsAt) return false;
+    if (!this.allNightActorsDone()) return false;
+    if (!this.nightSettledAt) {
+      this.nightSettledAt = now + NIGHT_GRACE_MS;
+      return false;
+    }
+    if (now < this.nightSettledAt) return false;
+    this.nightSettledAt = null;
+    this.advance();
+    return true;
   }
 
   resolveNight() {
@@ -805,7 +903,8 @@ class Game {
       return { error: 'The village is asleep. Chat is muted until dawn.' };
     }
     const clean = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 240);
-    if (!clean) return null;
+    // Empty chat is a no-op (and must never reach an acknowledger as success).
+    if (!clean) return { error: 'Say something first.' };
     const message = {
       id: randomUUID().slice(0, 8),
       playerId: player.id,
@@ -816,6 +915,14 @@ class Game {
     };
     this.chat.push(message);
     if (this.chat.length > 80) this.chat.splice(0, this.chat.length - 80);
+
+    // Talking takes time. When a human speaks late in a discussion, give the
+    // room space to answer instead of cutting the conversation off — capped,
+    // so nobody can hold the table hostage.
+    if (this.phase === 'discuss' && !player.bot) {
+      const remaining = this.remainingMs();
+      if (remaining !== null && remaining < 12000) this.extendPhase(20000);
+    }
     return message;
   }
 
@@ -828,6 +935,7 @@ class Game {
 
   viewFor(playerId) {
     const me = this.players.get(playerId) || null;
+    if (me) this.chatSeen.set(playerId, this.chat.length);
     const over = this.phase === 'over';
     const inGame = this.phase !== 'lobby' && this.phase !== 'over';
     const spectator = !!me && inGame && !me.alive;
@@ -859,6 +967,7 @@ class Game {
         connected: p.connected,
         isHost: p.id === this.hostId,
         isBot: !!p.bot,
+        isHuman: !p.bot,
         claim: p.claim,
         isYou: !!me && me.id === p.id,
         role: revealRole ? p.role : null,
@@ -875,6 +984,12 @@ class Game {
       day: this.day,
       phaseEndsAt: this.phaseEndsAt,
       phaseDuration: this.phaseDuration || 0,
+      // Clock reference for every remote viewer. `serverNow` is the moment the
+      // view was built; `phaseStartedAt` lets a client that never sees a second
+      // message still animate the countdown from a single snapshot.
+      phaseStartedAt: this.phaseEndsAt && this.phaseDuration
+        ? this.phaseEndsAt - this.phaseDuration * 1000
+        : null,
       serverNow: this.now(),
       winner: this.winner,
       hostId: this.hostId,

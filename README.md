@@ -95,9 +95,17 @@ player's view into a read of the table, then acts on it.
   the deadline instead of splitting the vote, and answer accusations aimed at
   them.
 
-Timing is deliberate: night choices are made near the end of the night (after
-the day's claims), and ballots are cast at staggered moments, so the tally can
-actually form instead of everyone voting at once.
+Bots also hold a conversation rather than reciting positions. They open the
+discussion, press whoever has said nothing all day, back a case they agree
+with, and answer questions — including yours. Name a bot in chat and that bot
+is the one who replies, about two seconds later, without talking over anybody
+else. Lines are picked against the last few things that bot said, so the table
+does not repeat itself.
+
+Timing is deliberate: night choices take a few seconds of deliberation rather
+than a fixed share of the night (nothing new is learned after dark), and
+ballots are cast at staggered moments so the tally can form instead of everyone
+voting at once.
 
 `npm run test:bots` simulates hundreds of all-bot games on a virtual clock and
 checks that every game finishes, that both factions win regularly, and that
@@ -105,9 +113,9 @@ individual decisions (follow the seer, protect the seer, never vote a
 packmate) are rational. Each simulation seeds its own random stream, so a run
 is reproducible and the balance assertions cannot flicker.
 
-Current balance across 5–14 players is roughly **41% village / 59% wolves**,
-with day-one banishments landing on a wolf about a third of the time against a
-12% chance baseline. The deal scales with the table to keep that honest: one
+Current balance across 5–14 players is roughly **40% village / 60% wolves**,
+with day-one banishments landing on a wolf more than half the time against a
+roughly 13% chance baseline. The deal scales with the table to keep that honest: one
 wolf at five players, two from six to eight, three at nine and ten, four above
 that. The doctor also cannot protect the same person two nights in a row —
 without that rule a claimed seer is unkillable and small tables are unwinnable.
@@ -115,11 +123,13 @@ without that rule a claimed seer is unkillable and small tables are unwinnable.
 ## How a round plays out
 
 1. **The deal** — every player gets a private role card.
-2. **Night** (40s) — wolves choose a victim, the doctor chooses a patient, the seer
-   investigates. Chat is muted so nothing leaks.
+2. **Night** (up to 40s) — wolves choose a victim, the doctor chooses a patient, the
+   seer investigates. Chat is muted so nothing leaks, and dawn breaks a moment
+   after the last action rather than waiting out the clock.
 3. **Dawn** (14s) — deaths are announced and the dead player's role is revealed. The
    doctor's save is announced without naming the patient.
-4. **Discussion** (90s) — open chat. The host can skip ahead.
+4. **Discussion** (90s, or 25s at a solo table) — open chat. "Keep talking" buys
+   another 20 seconds once; the host can skip ahead.
 5. **The vote** (30s) — one vote each (or skip). Most votes is banished; a tie spares
    everyone. The banished player's role is revealed.
 6. Repeat until **the village wins** (all wolves dead) or **the wolves win** (wolves

@@ -163,6 +163,52 @@ function analyse(view, rng) {
   const villageAlive = living.length - wolvesAlive;
   const urgency = clamp(1 - villageAlive / Math.max(1, living.length), 0, 1);
 
+  // ---- conversation state ------------------------------------------
+  // Who actually speaks? Bots reason about a human the same way they reason
+  // about each other: the human is just another seat that talks.
+  const chats = (view.chat || []).filter((m) => m.kind === 'chat');
+  const humans = livingOthers.filter((p) => p.isHuman ?? !p.isBot);
+  const humanMessages = chats.filter((m) => humans.some((h) => h.id === m.playerId));
+
+  // Players who have not said anything today: the thing a table notices first.
+  const spokeToday = new Set(chats.filter((m) => m.day === view.day).map((m) => m.playerId));
+  const silentToday = livingOthers.filter((p) => !spokeToday.has(p.id));
+
+  // A question aimed at the table, and nobody has answered it yet.
+  const question = chats
+    .slice()
+    .reverse()
+    .find(
+      (m) =>
+        m.day === view.day &&
+        m.playerId !== me.id &&
+        /\?/.test(m.text) &&
+        !chats.some((later) => later.day === m.day && later.at > m.at && later.playerId !== m.playerId)
+    );
+
+  const lastChat = chats[chats.length - 1] || null;
+
+  // The most recent human message that nobody has answered yet. This is what
+  // "responding to the player" actually means: a line spoken after it counts
+  // as an answer, whoever it came from.
+  const unansweredHuman = (() => {
+    const lastHuman = humanMessages[humanMessages.length - 1];
+    if (!lastHuman) return null;
+    const speaker = players.find((p) => p.id === lastHuman.playerId);
+    const name = speaker ? speaker.name : null;
+    // Saying something after the human is not the same as answering them. The
+    // reply lines all name the person they are talking to, so look for that.
+    const answered = chats.some(
+      (m) =>
+        m.at > lastHuman.at &&
+        !humans.some((h) => h.id === m.playerId) &&
+        name &&
+        m.text.includes(name)
+    );
+    return answered ? null : lastHuman;
+  })();
+  const saidToday = chats.filter((m) => m.day === view.day).length;
+
   return {
     view,
     me,
@@ -189,6 +235,14 @@ function analyse(view, rng) {
     villageAlive,
     urgency,
     day: view.day,
+    chats,
+    humans,
+    humanMessages,
+    unansweredHuman,
+    silentToday,
+    question: question || null,
+    lastChat,
+    saidToday,
     byId: (id) => players.find((p) => p.id === id) || null,
     nameOf: (id) => players.find((p) => p.id === id)?.name || 'someone',
   };
@@ -543,6 +597,11 @@ const LINES = {
   seerContinue: [
     'I am the Seer. {target} is a werewolf. I checked them myself.',
   ],
+  seerHold: [
+    'I have already told you about {target}. Nothing has changed.',
+    'My read on {target} stands. I am not going to keep repeating it.',
+    'We are spending the day relitigating what I already told you about {target}.',
+  ],
   doctorSoft: [
     'Keep your heads. Nobody knows who is who yet.',
     'We have one vote today. Let us spend it on the clearest signal.',
@@ -570,10 +629,64 @@ const LINES = {
     'Quiet night. That tells us something on its own.',
     'A saved life? Interesting. The doctor is doing work.',
   ],
+
+  /* --- conversation: a table that answers each other ------------- */
+
+  // Answering a direct question. {target} is whoever asked it.
+  reply: [
+    'Fair question, {target}. My read is still the quiet ones.',
+    'I hear you, {target}. I would rather be wrong out loud than silent.',
+    'That is a good angle, {target}. Give me until the vote and I will commit.',
+    'Not dodging, {target} — I just do not have a clean answer yet.',
+    'You want a name? {target}, I think you are pushing too hard. But not today.',
+  ],
+  // Pressing someone who has said nothing all day.
+  pressQuiet: [
+    '{target}, you have not said a word. Give us something.',
+    'Say something, {target}. Silence is how wolves survive the day.',
+    '{target} — one read, that is all I am asking for.',
+  ],
+  // Agreeing with someone who just made a case.
+  support: [
+    'That tracks. I was leaning the same way, {target}.',
+    'I buy it, {target}. Count my vote with yours.',
+    'Good case, {target}. I want to hear the answer before I commit.',
+  ],
+  // Opening a discussion that has gone quiet.
+  opener: [
+    'Right. Nobody died to nothing — somebody in this village is lying.',
+    'Let us start with the obvious: who has been agreeing with everyone?',
+    'I want to hear from the people who have said nothing.',
+    'Before we vote, someone explain yesterday to me.',
+  ],
+  // A wolf steering the room without sticking its neck out.
+  stir: [
+    'Does nobody else find the silence from the back of the room strange?',
+    'We are being led somewhere. I just cannot tell by whom yet.',
+    'Two villagers die and we argue about tone? Come on.',
+  ],
+  // The human has spoken and the wolves need to look busy.
+  acknowledge: [
+    'Noted, {target}.',
+    'I would not put it that way, {target}, but I follow the logic.',
+    'Good — somebody is actually thinking, {target}.',
+  ],
+  // Small stalling noise while the bot "thinks".
+  fill: [
+    'Hold on. Let me think about that.',
+    'Give me a second — I want to get this right.',
+    'Hm. That changes the shape of the day.',
+  ],
 };
 
 function say(ctx, kind, targetName) {
-  const line = pick(LINES[kind] || LINES.generic, ctx.rng);
+  const options = LINES[kind] || LINES.generic;
+  const mine = (ctx.chats || [])
+    .filter((m) => m.playerId === ctx.me.id)
+    .slice(-4)
+    .map((m) => m.text);
+  const fresh = options.filter((line) => !mine.includes(line.replace('{target}', targetName || 'that player')));
+  const line = pick(fresh.length ? fresh : options, ctx.rng);
   return line.replace('{target}', targetName || 'that player');
 }
 
@@ -691,6 +804,9 @@ function planFor(view) {
 
   if (view.phase === 'discuss' || view.phase === 'dawn') {
     const hasClaimed = !!me.claim;
+    // Dawn is a report, not a conversation: the engine mutes chat until
+    // discussion opens, so a bot talking here is talking to itself.
+    const talking = view.phase === 'discuss';
 
     // Seer claims when the moment is right.
     if (me.role === 'seer' && !hasClaimed && me.claim !== 'seer' && ctx.knownWolves.size) {
@@ -712,7 +828,9 @@ function planFor(view) {
         const already = (ctx.view.accusations || []).some(
           (a) => a.playerId === me.id && a.targetId === wolf.id
         );
+        // Say it once. Repeating the reveal every phase is noise, not pressure.
         if (!already) steps.push({ type: 'accuse', targetId: wolf.id, text: say(ctx, 'seerContinue', wolf.name) });
+        else steps.push({ type: 'chat', text: say(ctx, 'seerHold', wolf.name) });
         return steps;
       }
     }
@@ -724,7 +842,11 @@ function planFor(view) {
       if (cleared.length && rng() < (ctx.day >= 2 ? 0.98 : 0.85)) {
         steps.push({ type: 'claim', role: 'seer' });
         const pick2 = cleared[cleared.length - 1];
-        steps.push({ type: 'clear', targetId: pick2.targetId });
+        // Only state a clear the table has not already been told.
+        const alreadySaid = (ctx.view.chat || []).some(
+          (m) => m.kind === 'clear' && m.playerId === me.id && m.targetId === pick2.targetId
+        );
+        if (!alreadySaid) steps.push({ type: 'clear', targetId: pick2.targetId });
         return steps;
       }
     }
@@ -814,10 +936,70 @@ function planFor(view) {
       return steps;
     }
 
+    // ---- conversation ------------------------------------------------
+    // A table that only ever states positions feels like a machine. Bots read
+    // the room: they answer questions, press the quiet, back a decent case,
+    // and give the human something to react to. Discussion only — dawn is
+    // muted.
+    if (!talking) return steps;
+    const mineToday = ctx.chats.filter((m) => m.playerId === me.id && m.day === ctx.day).length;
+    const lastMine = ctx.chats.filter((m) => m.playerId === me.id).slice(-1)[0] || null;
+    const sinceMine = lastMine ? ctx.chats.filter((m) => m.at > lastMine.at).length : 99;
+    // Someone else has had the floor since this bot last spoke.
+    let canChimeIn = sinceMine > 0;
+    // A question still hanging in the air is the one thing worth speaking over
+    // anybody for — otherwise a quiet bot never answers anyone.
+    const openQuestion = ctx.question && ctx.question.playerId !== me.id ? ctx.question : null;
+    if (openQuestion) canChimeIn = true;
+
+    // Answer a question that is still hanging in the air. This is the most
+    // human thing a bot can do, so it comes before making its own case.
+    if (canChimeIn && openQuestion) {
+      const asker = ctx.byId(openQuestion.playerId);
+      const wantsMe = asker && new RegExp('\\b' + me.name + '\\b', 'i').test(openQuestion.text);
+      // The person named answers. Failing that, the table's most talkative
+      // seat picks it up rather than letting the question die.
+      if (asker && (wantsMe || rng() < 0.75)) {
+        steps.push({ type: 'chat', text: say(ctx, 'reply', asker.name) });
+        return steps;
+      }
+    }
+
+    // A human who has just spoken gets an answer from somebody in the room.
+    if (ctx.unansweredHuman) {
+      const human = ctx.byId(ctx.unansweredHuman.playerId);
+      const asked = /\?/.test(ctx.unansweredHuman.text);
+      // Being named is an instruction, not a suggestion: that bot answers.
+      const named = new RegExp('\\b' + me.name + '\\b', 'i').test(ctx.unansweredHuman.text);
+      if (human && (named || rng() < 0.7)) {
+        steps.push({ type: 'chat', text: say(ctx, asked || named ? 'reply' : 'support', human.name) });
+        return steps;
+      }
+    }
+
+    // Press somebody who has been silent all day, once per day per bot.
+    if (canChimeIn && ctx.silentToday.length && ctx.saidToday < 3 && rng() < 0.6) {
+      const quiet = ctx.silentToday[rng() < 0.5 ? 0 : Math.floor(rng() * ctx.silentToday.length)];
+      if (quiet) {
+        // Carry the claim with the line: by the time it is spoken the person
+        // may have answered, and nothing ages faster than accusing a silent
+        // player who has just started talking.
+        steps.push({ type: 'chat', text: say(ctx, 'pressQuiet', quiet.name), unlessSpoke: quiet.id });
+        return steps;
+      }
+    }
+
+    // Open the discussion if the room is dead.
+    if (ctx.saidToday === 0 && mineToday === 0) {
+      steps.push({ type: 'chat', text: say(ctx, me.role === 'werewolf' ? 'stir' : 'opener') });
+      return steps;
+    }
+
     // Ordinary chatter: accuse the top suspect, vouch for a friend, or
-    // reflect on the night. Limited so the table is not drowned out.
-    const recentMine = (ctx.view.chat || []).filter((m) => m.playerId === me.id && !m.kind).slice(-2);
-    if (recentMine.length >= 2 && rng() < 0.8) return steps;
+    // reflect on the night. Limited so the table is not drowned out — but a
+    // silent table is worse than a noisy one.
+    if (!canChimeIn && rng() < 0.9) return steps;
+    if (mineToday >= 3 && rng() < 0.85) return steps;
 
     const roll = rng();
     const suspects = ctx.livingOthers
@@ -888,6 +1070,8 @@ class BotController {
     this.phaseStartedAt = null;
     this.planned = { key: null, ids: new Set() };
     this.lastVisibility = new Map(); // playerId -> seen phase key while alive
+    this.seenChat = 0; // how much conversation the controller has reacted to
+    this.reaction = null; // { at, playerId } — a line queued in reply to a human
   }
 
   get key() {
@@ -903,6 +1087,7 @@ class BotController {
       this.planned = { key, ids: new Set() };
       // Anything left over from the previous phase is stale.
       this.queue = this.queue.filter((item) => item.phaseKey === key);
+      this.reaction = null;
     }
     if (this.phaseStartedAt === null) this.phaseStartedAt = now;
   }
@@ -915,7 +1100,9 @@ class BotController {
     // the table is running: a 2s vote cannot absorb a 300ms pause plus jitter.
     const cap = Math.max(80, duration * 0.3);
     if (game.phase === 'vote') return Math.min(2500, duration * 0.15, cap);
-    if (game.phase === 'discuss') return Math.min(3200, duration * 0.12, cap);
+    // Nobody answers a question the instant it is asked. Discussion opens with
+    // a genuine pause so the human gets a chance to speak first.
+    if (game.phase === 'discuss') return Math.min(4200, duration * 0.1, cap);
     if (game.phase === 'dawn') return Math.min(1500, duration * 0.2, cap);
     return Math.min(1200, duration * 0.1, cap);
   }
@@ -931,14 +1118,86 @@ class BotController {
     const elapsed = now - this.phaseStartedAt;
     const startAt = now + Math.max(200, this.thinkDelay() - elapsed);
     const window = Math.max(300, duration * 0.55);
-    const spacing = Math.min(1400, Math.max(250, window / Math.max(1, steps.length)));
+    // Talk is leaving a pause between lines: a case, a beat, then the
+    // conclusion. Actions stay brisk so the phase is not wasted.
+    const talking = game.phase === 'discuss' || game.phase === 'dawn';
+    const base = talking ? 1600 : 900;
+    const spacing = Math.min(base, Math.max(250, window / Math.max(1, steps.length)));
     steps.forEach((step, i) => {
+      // A bot that just spoke waits a little longer before speaking again.
+      const extra = step.type === 'chat' && i > 0 ? spacing * 0.4 : 0;
       this.queue.push({
-        at: startAt + i * spacing + Math.random() * spacing * 0.35,
+        at: startAt + i * spacing + extra + Math.random() * spacing * 0.45,
         playerId,
         step,
         phaseKey: this.phaseKey,
       });
+    });
+  }
+
+  /**
+   * React to fresh conversation. Bots do not interrupt each other — exactly one
+   * seat picks up the thread, and only when somebody else has spoken since.
+   */
+  reactToChat(now) {
+    const game = this.game;
+    const chat = game.chat || [];
+    if (chat.length <= this.seenChat) return;
+    const fresh = chat.slice(this.seenChat);
+    this.seenChat = chat.length;
+
+    if (game.phase !== 'discuss') return;
+    if (this.reaction) return; // one live reply at a time
+
+    const spoken = fresh.filter((m) => m.kind === 'chat');
+    if (!spoken.length) return;
+    const last = spoken[spoken.length - 1];
+
+    // The room answers the human first; between bots the phase plan can wait.
+    const fromHuman = [...game.players.values()].some((p) => p.id === last.playerId && !p.bot);
+    if (!fromHuman && Math.random() > 0.35) return;
+
+    // Prefer a seat that has not spoken yet this phase, so the answer feels
+    // like a turn taken rather than an interruption.
+    const quiet = game.bots.filter(
+      (bot) =>
+        bot.alive &&
+        bot.id !== last.playerId &&
+        !this.queue.some((item) => item.playerId === bot.id && item.step.type === 'chat')
+    );
+    const anyBot = game.bots.filter((bot) => bot.alive && bot.id !== last.playerId);
+    let candidates = quiet.length ? quiet : anyBot;
+    if (!candidates.length) return;
+
+    // If somebody was named, they answer. That is what being spoken to means.
+    const named = candidates.find((bot) =>
+      new RegExp('\\b' + bot.name + '\\b', 'i').test(last.text)
+    );
+    if (!named) {
+      const everyoneNamed = game.bots.find(
+        (bot) => bot.alive && bot.id !== last.playerId && new RegExp('\\b' + bot.name + '\\b', 'i').test(last.text)
+      );
+      if (everyoneNamed) {
+        candidates = [everyoneNamed];
+        // Make room for the answer by dropping what they were about to say.
+        this.queue = this.queue.filter(
+          (item) => !(item.playerId === everyoneNamed.id && item.step.type === 'chat')
+        );
+      }
+    }
+    const responder = named || candidates[Math.floor(Math.random() * candidates.length)];
+    // The reply replaces whatever this bot was about to say, and the floor is
+    // then held by that one answer — nobody else piles on.
+    this.queue = this.queue.filter(
+      (item) => !(item.playerId === responder.id && item.step.type === 'chat')
+    );
+    const delay = 1200 + Math.random() * 2000; // a beat of thought, then an answer
+    this.reaction = { at: now + delay, playerId: responder.id };
+    this.queue.push({
+      at: now + delay,
+      playerId: responder.id,
+      step: { type: 'react' },
+      phaseKey: this.phaseKey,
     });
   }
 
@@ -972,7 +1231,12 @@ class BotController {
       }
     }
 
-    // 2. Deadline guard. Ballots are deliberately held back so bots can react
+    // 2. Someone said something. A real table turns its head; bots should not
+    //    wait out a stale plan when a human addresses the room. One bot answers
+    //    within a couple of seconds, then the queue is left alone again.
+    this.reactToChat(now);
+
+    // 3. Deadline guard. Ballots are deliberately held back so bots can react
     //    to the wagon, but a ballot that misses the deadline is a lost vote —
     //    and enough of those turn every day into a tie. Whatever is still
     //    uncast with the clock nearly out gets cast now.
@@ -1006,7 +1270,7 @@ class BotController {
       }
     }
 
-    // 3. Plan for bots that have had their thinking time and are still undecided.
+    // 4. Plan for bots that have had their thinking time and are still undecided.
     if (now - this.phaseStartedAt < this.thinkDelay()) return;
 
     for (const bot of game.bots) {
@@ -1023,8 +1287,11 @@ class BotController {
       // day (a seer claim, an accusation) changes who is worth killing.
       if (game.phase === 'night') {
         const remaining = game.remainingMs ? game.remainingMs() : 0;
-        const duration = (game.phaseDuration || 10) * 1000;
-        const at = now + Math.max(300, remaining * 0.45 + Math.random() * remaining * 0.25);
+        // A beat of deliberation, not a fraction of the night. Chat is muted
+        // after dark, so nothing new can be learned by waiting longer — the
+        // old "wait 45% of the phase" rule was pure dead air before dawn.
+        const think = 1800 + Math.random() * 4200;
+        const at = now + Math.max(200, Math.min(think, remaining * 0.5));
         this.queue.push({ at, playerId: bot.id, step: { type: 'decideNight' }, phaseKey: this.phaseKey });
         continue;
       }
@@ -1064,16 +1331,60 @@ class BotController {
     const player = game.players.get(playerId);
     if (!player || !player.alive) return;
 
+    // A live reply: re-read the room at the moment of speaking, so the answer
+    // is to what was actually said rather than to a plan made a phase ago.
+    if (step.type === 'react') {
+      this.reaction = null;
+      if (game.phase !== 'discuss') return;
+
+      // Somebody may have answered already, and this bot may have spoken a
+      // moment ago. Either way there is nothing left to add right now.
+      const recent = game.chat.slice(-4);
+      const mineJustNow = recent.some(
+        (m) => m.playerId === playerId && game.now() - m.at < 3000
+      );
+      if (mineJustNow) return;
+
+      const view = game.viewFor(playerId);
+      const line = planFor(view).find((s) => s.type === 'chat');
+      if (!line) return;
+      // Do not repeat the last thing this bot said, verbatim.
+      const lastMine = [...game.chat].reverse().find((m) => m.playerId === playerId);
+      if (lastMine && lastMine.text === line.text) return;
+
+      const message = game.addChat(playerId, line.text);
+      if (message && !message.error) {
+        message.day = game.day;
+        this.log(`[bot] ${player.name}: ${line.text}`);
+      }
+      return;
+    }
+
     if (step.type === 'chat') {
+      // A line that only makes sense if someone is still quiet.
+      if (step.unlessSpoke) {
+        const target = game.players.get(step.unlessSpoke);
+        const spoke = game.chat.some((m) => m.playerId === step.unlessSpoke && m.kind === 'chat');
+        if (!target || spoke) return;
+      }
       const message = game.addChat(playerId, step.text);
-      if (message && !message.error) this.log(`[bot] ${player.name}: ${step.text}`);
+      if (message && !message.error) {
+        message.day = game.day;
+        this.log(`[bot] ${player.name}: ${step.text}`);
+      }
       return;
     }
     if (step.type === 'accuse') {
       const message = game.accuse(playerId, step.targetId);
       if (message && !message.error) {
+        message.day = game.day;
         this.log(`[bot] ${player.name} accuses ${game.players.get(step.targetId)?.name}`);
-        if (step.text) game.addChat(playerId, step.text);
+        // The structured accusation is what bots reason about; the sentence is
+        // what the table reads. Keep both, on the same message.
+        if (step.text) {
+          message.text = step.text;
+          message.spoken = true;
+        }
       }
       return;
     }

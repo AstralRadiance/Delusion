@@ -1405,6 +1405,28 @@ body[data-phase="night"] .moon {
   word-break: break-word;
 }
 
+.chat-msg__tag {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid rgba(157, 176, 214, 0.28);
+  font-size: 9.5px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--faint);
+  vertical-align: 1px;
+}
+
+.chat-msg__tag--clear {
+  border-color: rgba(120, 226, 190, 0.4);
+  color: var(--mint);
+}
+
+.chat-msg__tag--warn {
+  border-color: rgba(232, 116, 116, 0.42);
+  color: var(--danger);
+}
+
 .chat-msg.is-you .chat-msg__who {
   color: var(--mint);
 }

@@ -264,6 +264,16 @@ io.on('connection', (socket) => {
     });
   });
 
+  socket.on('game:keepTalking', (_payload, ack) => {
+    withGame(socket, (game, player) => {
+      if (!game || !player) return respond(ack, fail('You are not in a lobby.'));
+      const result = game.keepTalking(player.id);
+      if (result.error) return respond(ack, fail(result.error));
+      broadcast(game);
+      respond(ack, { ok: true });
+    });
+  });
+
   socket.on('game:skip', (_payload, ack) => {
     withGame(socket, (game, player) => {
       if (!game || !player) return respond(ack, fail('You are not in a lobby.'));
@@ -349,6 +359,17 @@ setInterval(() => {
       if (!queuedBefore && controller.busy) changed = true;
       // Voting bots change the tally, so refresh the board as they go.
       if (controller.busy && game.phase === 'vote') changed = true;
+    }
+    // A bot can speak in a quiet discussion without any other board change.
+    // Those lines still have to reach the humans, so treat unseen chat as an
+    // update in its own right.
+    if (!changed) {
+      for (const player of game.players.values()) {
+        if (player.socketId && game.hasUnseenChat(player.id)) {
+          changed = true;
+          break;
+        }
+      }
     }
     if (changed) broadcast(game);
   }

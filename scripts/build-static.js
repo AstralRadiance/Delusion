@@ -159,12 +159,9 @@ function buildApp() {
   );
 
 
-  // Countdowns read the engine's own "now", so they stay correct whether the
-  // local clock runs at wall speed or accelerated with ?speed=.
-  app = app.replace(
-    '    return Math.max(0, view.phaseEndsAt - Date.now());',
-    '    return Math.max(0, view.phaseEndsAt - (view.serverNow || Date.now()));'
-  );
+  // Countdowns need no special casing: app.js derives the game clock from
+  // serverNow plus the time since the view arrived, which is correct for the
+  // hosted server and for the in-page engine alike (including ?speed=).
 
   // Expose the transport for diagnostics ("delusion socket" in devtools).
   app = app.replace(

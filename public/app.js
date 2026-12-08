@@ -19,6 +19,10 @@
     drafts: {},
     ready: false,
     connected: false,
+    // When the current view arrived, and how far this browser's clock drifts
+    // from the game's. Both feed the countdown.
+    viewReceivedAt: 0,
+    clockOffset: 0,
     revealAck: false,
     lastPhase: null,
     lastRole: null,
@@ -335,7 +339,15 @@
       .map(
         (m) => `
       <div class="chat-msg ${m.playerId === meId ? 'is-you' : ''}">
-        <span class="chat-msg__who">${esc(m.name)}</span>
+        <span class="chat-msg__who">${esc(m.name)}${
+          m.kind === 'claim'
+            ? ' <span class="chat-msg__tag">claim</span>'
+            : m.kind === 'clear'
+              ? ' <span class="chat-msg__tag chat-msg__tag--clear">clear</span>'
+              : m.kind === 'accuse'
+                ? ' <span class="chat-msg__tag chat-msg__tag--warn">accuses</span>'
+                : ''
+        }</span>
         <span class="chat-msg__text">${esc(m.text)}</span>
       </div>`
       )
@@ -506,9 +518,23 @@
 
   /* ------------------------------- game --------------------------- */
 
+  /**
+   * Where the game clock has got to. `serverNow` is a snapshot taken when the
+   * view was built, so on its own it never advances — the countdown has to add
+   * the time that has passed since that message arrived. We also subtract the
+   * one-off error we saw between the server's clock and this browser's, so the
+   * deadline is right even when the two machines disagree.
+   */
+  function gameNow() {
+    const view = S.view;
+    if (!view || !view.serverNow) return Date.now();
+    const age = S.viewReceivedAt ? Date.now() - S.viewReceivedAt : 0;
+    return view.serverNow + Math.max(0, age) - (S.clockOffset || 0);
+  }
+
   function timeLeft(view) {
-    if (!view.phaseEndsAt) return null;
-    return Math.max(0, view.phaseEndsAt - Date.now());
+    if (!view || !view.phaseEndsAt) return null;
+    return Math.max(0, view.phaseEndsAt - gameNow());
   }
 
   function bannerFor(view) {
@@ -678,7 +704,12 @@
     if (view.phase === 'discuss') {
       return `<div class="prompt-title">Talk it out</div>
         <p class="prompt-text">Ask hard questions. Who was quiet at dawn? Who is too quick to accuse?</p>
-        <p class="prompt-note">The vote opens when the discussion timer ends.</p>`;
+        <p class="prompt-note">The vote opens when the discussion timer ends.</p>
+        ${
+          view.phaseExtended
+            ? '<p class="prompt-note prompt-note--live">Extra time — the table is still talking.</p>'
+            : '<button type="button" class="btn btn--ghost btn--sm" data-act="keep-talking">Keep talking</button>'
+        }`;
     }
 
     if (view.phase === 'dawn') {
@@ -925,7 +956,7 @@
                 : '<p class="hint">No votes were cast.</p>'
             }
           </div>
-          <p class="hint" style="margin-top:20px">Night falls in ${Math.max(1, Math.ceil((view.phaseEndsAt - Date.now()) / 1000))}s…</p>
+          <p class="hint" style="margin-top:20px">Night falls in ${Math.max(1, Math.ceil(timeLeft(view) / 1000))}s…</p>
         </div>
       </section>`;
   }
@@ -1028,6 +1059,13 @@
 
   socket.on('state', (view) => {
     if (!view) return;
+    // Stamp the arrival and measure the clock we should be counting against.
+    // The offset is learned once per phase: re-measuring on every message would
+    // make the countdown jitter every time a bot spoke.
+    S.viewReceivedAt = Date.now();
+    if (view.serverNow && (!S.view || S.view.phase !== view.phase)) {
+      S.clockOffset = view.serverNow - Date.now();
+    }
     if (view.phase !== S.lastPhase) {
       if (view.phase === 'reveal') S.revealAck = false;
       S.lastPhase = view.phase;
@@ -1176,6 +1214,7 @@
         return call('player:claim', { role });
       }
       if (act === 'rematch') return call('lobby:rematch');
+      if (act === 'keep-talking') return call('game:keepTalking');
       if (act === 'skip') return call('game:skip');
       if (act === 'skip-vote') return call('game:vote', { targetId: 'skip' });
       if (act === 'leave') {
