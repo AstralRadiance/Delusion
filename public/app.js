@@ -1,0 +1,1299 @@
+/* ==================================================================
+   Delusion — client
+   ================================================================== */
+(() => {
+  'use strict';
+
+  const socket = io();
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const app = $('#app');
+  const STORE = 'delusion.session.v1';
+  const NAME_KEY = 'delusion.name';
+
+  const S = {
+    session: loadSession(),
+    view: null,
+    drafts: {},
+    ready: false,
+    connected: false,
+    revealAck: false,
+    lastPhase: null,
+    lastRole: null,
+    stats: { players: 0, lobbies: 0 },
+  };
+
+  /* ------------------------------ helpers ------------------------- */
+
+  function loadSession() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(STORE) || 'null');
+      return raw && raw.code && raw.token ? raw : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveSession(session) {
+    S.session = session;
+    try {
+      if (session) localStorage.setItem(STORE, JSON.stringify(session));
+      else localStorage.removeItem(STORE);
+    } catch {
+      /* private mode */
+    }
+  }
+
+  const esc = (value) =>
+    String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;',
+    })[ch]);
+
+  const initial = (name) => (String(name || '?').trim()[0] || '?').toUpperCase();
+
+  function toast(message, tone = 'info') {
+    if (!message) return;
+    const host = $('#toasts');
+    const el = document.createElement('div');
+    el.className = 'toast';
+    el.dataset.tone = tone;
+    el.textContent = message;
+    host.appendChild(el);
+    setTimeout(() => {
+      el.classList.add('is-out');
+      setTimeout(() => el.remove(), 320);
+    }, 3400);
+  }
+
+  async function call(event, payload = {}) {
+    return new Promise((resolve) => {
+      socket.timeout(8000).emit(event, payload, (err, res) => {
+        if (err) {
+          toast('The server did not answer. Check your connection.', 'error');
+          return resolve({ ok: false });
+        }
+        if (res && res.error) {
+          toast(res.error, 'error');
+          return resolve(res);
+        }
+        resolve(res || { ok: true });
+      });
+    });
+  }
+
+  const ICONS = {
+    villager: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 12.4a3.6 3.6 0 1 0 0-7.2 3.6 3.6 0 0 0 0 7.2Z" stroke="currentColor" stroke-width="1.6"/><path d="M4.5 20.2c.6-3.4 3.7-5.6 7.5-5.6s6.9 2.2 7.5 5.6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>`,
+    doctor: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.2 5 6.1v5.6c0 4 2.9 7.2 7 9.1 4.1-1.9 7-5.1 7-9.1V6.1L12 3.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M12 8.6v6.2M8.9 11.7h6.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>`,
+    seer: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M2.6 12S6 5.8 12 5.8 21.4 12 21.4 12 18 18.2 12 18.2 2.6 12 2.6 12Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="1.1" fill="currentColor"/></svg>`,
+    werewolf: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 21.2c-4.7 0-8.4-3.3-8.4-7.4 0-1.4.4-2.7 1.2-3.7l-1-4 3.7 1.7A8.7 8.7 0 0 1 12 6.6c1.6 0 3.1.4 4.5 1.2l3.7-1.7-1 4c.8 1 1.2 2.3 1.2 3.7 0 4.1-3.7 7.4-8.4 7.4Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="9.4" cy="12.1" r="1.15" fill="currentColor"/><circle cx="14.6" cy="12.1" r="1.15" fill="currentColor"/><path d="M9.8 15.6c.6.8 1.3 1.2 2.2 1.2s1.6-.4 2.2-1.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
+  };
+
+  const roleIcon = (role) => ICONS[role] || ICONS.villager;
+  const ROLE_ORDER = ['werewolf', 'seer', 'doctor', 'villager'];
+
+  /* ------------------------- phase presentation ------------------- */
+
+  const PHASES = {
+    lobby: { label: 'Lobby', note: 'Waiting for players' },
+    reveal: { label: 'The deal', note: 'Learn your role' },
+    night: { label: 'Night', note: 'The village sleeps' },
+    dawn: { label: 'Dawn', note: 'The village wakes' },
+    discuss: { label: 'Discussion', note: 'Accuse, defend, decide' },
+    vote: { label: 'The vote', note: 'Choose who leaves' },
+    verdict: { label: 'Verdict', note: 'The village has spoken' },
+    over: { label: 'Game over', note: 'The end' },
+  };
+
+  /* ------------------------------ render -------------------------- */
+
+  function render() {
+    const active = document.activeElement;
+    const focusId = active && active.id ? active.id : null;
+    const selStart = active && 'selectionStart' in active ? active.selectionStart : null;
+    const selEnd = active && 'selectionEnd' in active ? active.selectionEnd : null;
+
+    document.querySelectorAll('#app input').forEach((input) => {
+      if (input.id) S.drafts[input.id] = input.value;
+    });
+
+    document.body.dataset.phase = S.view ? S.view.phase : 'home';
+
+    let html = '';
+    if (!S.view) html = homeHTML();
+    else if (S.view.phase === 'lobby') html = lobbyHTML(S.view);
+    else html = gameHTML(S.view);
+
+    app.innerHTML = html;
+    restoreInputs();
+    renderOverlays();
+
+    if (focusId) {
+      const el = document.getElementById(focusId);
+      if (el && typeof el.focus === 'function') {
+        el.focus({ preventScroll: true });
+        try {
+          if (selStart !== null && el.setSelectionRange) el.setSelectionRange(selStart, selEnd);
+        } catch {
+          /* not a text input */
+        }
+      }
+    }
+
+    scrollChats();
+    updateStats();
+  }
+
+  function restoreInputs() {
+    const nameField = $('#homeName');
+    if (nameField) {
+      const cached = S.drafts.homeName ?? localStorage.getItem(NAME_KEY) ?? '';
+      nameField.value = cached;
+      S.drafts.homeName = cached;
+    }
+    const joinCode = $('#joinCode');
+    if (joinCode) joinCode.value = (S.drafts.joinCode || '').toUpperCase();
+    for (const id of ['lobbyChatInput', 'gameChatInput']) {
+      const el = document.getElementById(id);
+      if (el) el.value = S.drafts[id] || '';
+    }
+  }
+
+  function scrollChats() {
+    document.querySelectorAll('.chat-scroll').forEach((box) => {
+      if (box.dataset.scrolled === 'away') return;
+      box.scrollTop = box.scrollHeight;
+    });
+  }
+
+  function updateStats() {
+    const text = $('#liveStatsText');
+    if (!text) return;
+    const { players, lobbies } = S.stats;
+    text.textContent = players > 0 ? `${players} online · ${lobbies} ${lobbies === 1 ? 'lobby' : 'lobbies'}` : 'No one online yet';
+  }
+
+  /* ------------------------------- home --------------------------- */
+
+  function homeHTML() {
+    const roles = [
+      ['villager', 'Trust your instincts.', 'village'],
+      ['seer', 'One truth each night.', 'village'],
+      ['doctor', 'One life, saved.', 'village'],
+      ['werewolf', 'Hide in plain sight.', 'werewolf'],
+    ];
+    return `
+      <section class="home">
+        <div class="home__hero">
+          <p class="eyebrow"><span class="dot dot--amber"></span> Real-time social deduction</p>
+          <h1 class="hero-title">The village is quiet.<br /><em>Something is not.</em></h1>
+          <p class="hero-sub">
+            Werewolves hide among villagers, taking one life a night. Talk, accuse and vote
+            before they outnumber you. Five to sixteen players — no downloads, no accounts.
+          </p>
+
+          <div class="hero-actions">
+            <div class="field field--inline">
+              <label class="field__label" for="homeName">Your name</label>
+              <input class="input input--lg" id="homeName" maxlength="16" placeholder="e.g. Morgan" autocomplete="nickname" />
+            </div>
+            <button class="btn btn--primary btn--lg" data-act="create" type="button">
+              Create a lobby
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h14m-5-6 6 6-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+          </div>
+
+          <form class="join-row" id="joinForm" autocomplete="off">
+            <div class="field">
+              <label class="field__label" for="joinCode">Or join with a code</label>
+              <input class="input input--code" id="joinCode" maxlength="6" placeholder="ABCD" spellcheck="false" />
+            </div>
+            <button class="btn btn--secondary" type="submit">Join lobby</button>
+          </form>
+          <p class="form-error" id="homeError" role="alert" hidden></p>
+        </div>
+
+        <aside class="home__panel">
+          <div class="panel-heading">
+            <h2>The cast</h2>
+            <p>Start simple — four roles, two goals.</p>
+          </div>
+          <ul class="role-strip">
+            ${roles
+              .map(
+                ([role, tease, team]) => `
+              <li class="${team === 'werewolf' ? 'is-wolf' : ''}">
+                <span class="emblem" data-role="${role}">${roleIcon(role)}</span>
+                <span>
+                  <span class="role-name">${role.charAt(0).toUpperCase() + role.slice(1)}</span><br />
+                  <span class="role-tease">${tease}</span>
+                </span>
+                <span class="role-team">${team === 'werewolf' ? 'Wolves' : 'Village'}</span>
+              </li>`
+              )
+              .join('')}
+          </ul>
+          <div class="faction-row">
+            <div class="faction faction--village">
+              <span class="faction__label">Village</span>
+              <span class="faction__goal">Survive the night. Find the wolves.</span>
+            </div>
+            <div class="faction faction--wolf">
+              <span class="faction__label">Werewolves</span>
+              <span class="faction__goal">Outnumber them. Leave no witnesses.</span>
+            </div>
+          </div>
+        </aside>
+
+        <section class="steps">
+          <article class="step"><span class="step__num">01</span><h3>Gather</h3><p>Share a four-letter code. Everyone joins from a browser — phone or desktop.</p></article>
+          <article class="step"><span class="step__num">02</span><h3>Deal</h3><p>Roles stay secret. The wolves learn their pack; the village learns nothing.</p></article>
+          <article class="step"><span class="step__num">03</span><h3>Hunt</h3><p>Night actions resolve at dawn. The dead are revealed — the killer is not.</p></article>
+          <article class="step"><span class="step__num">04</span><h3>Decide</h3><p>Argue by day, then vote someone out. Ties spare everyone. Wolves win on numbers.</p></article>
+        </section>
+      </section>`;
+  }
+
+  /* ------------------------------ seats --------------------------- */
+
+  function seatHTML(player, opts = {}) {
+    const {
+      me = false,
+      targetable = false,
+      selected = false,
+      cta = '',
+      showVotes = false,
+      voteTotal = 0,
+      roleGuide = {},
+    } = opts;
+
+    const tags = [];
+    if (me) tags.push('<span class="tag tag--you">You</span>');
+    if (player.isHost) tags.push('<span class="tag tag--host">Host</span>');
+    if (!player.alive) tags.push('<span class="tag tag--dead">Dead</span>');
+    if (!player.connected) tags.push('<span class="tag">Away</span>');
+
+    const roleChip = player.role
+      ? `<span class="seat__role" data-team="${roleGuide[player.role]?.team || 'village'}">${esc(
+          roleGuide[player.role]?.name || player.role
+        )}</span>`
+      : '';
+
+    const voteBar =
+      showVotes && player.votes > 0
+        ? `<div class="seat__vote-bar"><span class="vote-bar"><span style="width:${Math.round(
+            (player.votes / Math.max(voteTotal, 1)) * 100
+          )}%"></span></span></div>`
+        : '';
+
+    return `
+      <li class="seat ${me ? 'is-you' : ''} ${!player.alive ? 'is-dead' : ''} ${
+        !player.connected ? 'is-away' : ''
+      } ${player.isWolf && player.role ? 'is-wolf' : ''} ${targetable ? 'is-targetable' : ''} ${
+        selected ? 'is-selected' : ''
+      }" ${targetable ? `data-target="${player.id}" role="button" tabindex="0"` : ''}>
+        <span class="seat__avatar" aria-hidden="true">${initial(player.name)}</span>
+        <span class="seat__body">
+          <span class="seat__name">${esc(player.name)} ${roleChip}</span>
+          <span class="seat__meta">
+            <span class="seat__tags">${tags.join('')}</span>
+            ${player.hasVoted && !showVotes ? '<span class="tag tag--ready">Voted</span>' : ''}
+            ${player.hasActed ? '<span class="tag tag--ready">Ready</span>' : ''}
+          </span>
+          ${voteBar}
+        </span>
+        <span class="seat__tags">
+          ${player.votes > 0 ? `<span class="seat__votes">${player.votes}<span class="vote-dots">${'<i></i>'.repeat(
+            Math.min(player.votes, 4)
+          )}</span></span>` : ''}
+          ${targetable ? `<span class="seat__cta">${esc(cta || 'Choose')}</span>` : ''}
+        </span>
+      </li>`;
+  }
+
+  function chatHTML(messages, meId) {
+    if (!messages.length) {
+      return `<p class="chat-empty">No chatter yet. Break the ice.</p>`;
+    }
+    return messages
+      .map(
+        (m) => `
+      <div class="chat-msg ${m.playerId === meId ? 'is-you' : ''}">
+        <span class="chat-msg__who">${esc(m.name)}</span>
+        <span class="chat-msg__text">${esc(m.text)}</span>
+      </div>`
+      )
+      .join('');
+  }
+
+  function logHTML(log) {
+    if (!log || !log.length) return '<p class="log-empty">The story has not begun.</p>';
+    return log
+      .slice()
+      .reverse()
+      .map((item) => `<li class="log-item" data-type="${esc(item.type)}">${esc(item.text)}</li>`)
+      .join('');
+  }
+
+  /* ------------------------------ lobby --------------------------- */
+
+  const ROLE_COPY = {
+    werewolf: 'Kills one player each night. Knows the pack.',
+    seer: 'Learns one player’s true nature each night.',
+    doctor: 'Protects one player from the wolves each night.',
+    villager: 'No power. Only instinct, argument and the vote.',
+  };
+
+  function lobbyHTML(view) {
+    const isHost = view.you && view.you.id === view.hostId;
+    const count = view.players.length;
+    const need = Math.max(0, 5 - count);
+    const plan = view.rolePlan;
+    const canStart = count >= 5 && view.settings.werewolf >= 1;
+
+    const stepper = (key, value, min, max, label) => `
+      <div class="stepper" role="group" aria-label="${label}">
+        <button type="button" data-act="settings" data-key="${key}" data-delta="-1" ${
+          !isHost || value <= min ? 'disabled' : ''
+        } aria-label="Fewer ${label}">−</button>
+        <output>${value}</output>
+        <button type="button" data-act="settings" data-key="${key}" data-delta="1" ${
+          !isHost || value >= max ? 'disabled' : ''
+        } aria-label="More ${label}">+</button>
+      </div>`;
+
+    const configRows = ROLE_ORDER.map((role) => {
+      const guide = view.roleGuide[role];
+      const max = role === 'werewolf' ? 6 : 3;
+      const editable = role !== 'villager';
+      return `
+        <div class="config-row">
+          <span class="emblem" data-role="${role}">${roleIcon(role)}</span>
+          <span>
+            <span class="role-name">${esc(guide.name)}</span><br />
+            <span class="role-desc">${esc(ROLE_COPY[role])}</span>
+          </span>
+          ${
+            editable
+              ? stepper(role, view.settings[role], role === 'werewolf' ? 1 : 0, max, guide.name)
+              : `<span class="chip">Fills the rest</span>`
+          }
+        </div>`;
+    }).join('');
+
+    return `
+      <section class="game">
+        <div class="game__head">
+          <div>
+            <p class="eyebrow"><span class="dot dot--mint"></span> Lobby <span class="sep">·</span> <span>${
+              need > 0 ? `${need} more to begin` : 'Ready when you are'
+            }</span></p>
+            <h1 class="game__title">Make your introductions.</h1>
+          </div>
+          <div class="code-block">
+            <span class="code-block__label">Lobby code</span>
+            <div class="code-block__value">
+              <strong id="lobbyCode">${esc(view.code)}</strong>
+              <button class="icon-btn" data-act="copy-code" type="button" title="Copy code" aria-label="Copy code">
+                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2.5" stroke="currentColor" stroke-width="1.7"/><path d="M15 6.5A2.5 2.5 0 0 0 12.5 4H6a2 2 0 0 0-2 2v6.5A2.5 2.5 0 0 0 6.5 15" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+              </button>
+            </div>
+            <button class="btn btn--ghost btn--xs" data-act="copy-link" type="button">Copy invite link</button>
+          </div>
+        </div>
+
+        <div class="game__grid">
+          <section class="card card--seats">
+            <header class="card__head">
+              <h2>Players <span class="count">${count}</span></h2>
+              <span class="hint">${view.players.filter((p) => p.connected).length} connected</span>
+            </header>
+            <ul class="seat-list">
+              ${view.players.map((p) => seatHTML(p, { me: p.isYou })).join('')}
+              ${need > 0
+                ? `<li class="seat" style="opacity:.5;border-style:dashed;background:transparent">
+                     <span class="seat__avatar" style="background:rgba(255,255,255,.06);color:#6c7a96;border-color:var(--line)">+</span>
+                     <span class="seat__body">
+                       <span class="seat__name">Waiting for ${need} more ${need === 1 ? 'player' : 'players'}</span>
+                       <span class="seat__meta">Share the code ${esc(view.code)} — five players minimum</span>
+                     </span>
+                   </li>`
+                : ''}
+            </ul>
+            <div class="lobby-actions">
+              ${
+                isHost
+                  ? `<button class="btn btn--primary" data-act="start" type="button" ${canStart ? '' : 'disabled'}>
+                       ${canStart ? 'Deal the roles' : `Need ${need} more`}
+                     </button>
+                     <button class="btn btn--ghost" data-act="leave" type="button">Close lobby</button>
+                     <span class="hint">You are the host. The round begins when you deal.</span>`
+                  : `<span class="hint" style="order:0;flex:1">Waiting for the host to deal the roles…</span>
+                     <button class="btn btn--ghost" data-act="leave" type="button">Leave lobby</button>`
+              }
+            </div>
+          </section>
+
+          <section class="card card--config">
+            <header class="card__head">
+              <h2>Role setup</h2>
+              <span class="hint">${isHost ? 'Adjust to taste' : 'Set by the host'}</span>
+            </header>
+            <div class="role-config ${isHost ? '' : 'is-locked'}">${configRows}</div>
+            <div class="role-plan">
+              <span class="chip chip--wolf">Werewolves <b>${plan.werewolf}</b></span>
+              <span class="chip chip--village">Village <b>${plan.villager + plan.seer + plan.doctor}</b></span>
+              ${plan.seer ? `<span class="chip">Seers <b>${plan.seer}</b></span>` : ''}
+              ${plan.doctor ? `<span class="chip">Doctors <b>${plan.doctor}</b></span>` : ''}
+              <span class="chip">${count} of ${view.settings.maxPlayers} seats</span>
+            </div>
+            ${
+              plan.villager === 0 && count > 0
+                ? `<p class="hint" style="margin-top:12px;color:var(--danger)">No plain villagers with this setup — every player has a special role.</p>`
+                : ''
+            }
+          </section>
+
+          <section class="card card--chat">
+            <header class="card__head"><h2>Table talk</h2><span class="hint">Pre-game</span></header>
+            <div class="chat-scroll" id="lobbyChat">${chatHTML(view.chat, view.you?.id)}</div>
+            <form class="chat-form" data-act="chat" data-channel="lobby">
+              <input class="input" id="lobbyChatInput" maxlength="240" placeholder="Say something…" autocomplete="off" />
+              <button class="btn btn--primary btn--sm" type="submit">Send</button>
+            </form>
+          </section>
+        </div>
+      </section>`;
+  }
+
+  /* ------------------------------- game --------------------------- */
+
+  function timeLeft(view) {
+    if (!view.phaseEndsAt) return null;
+    return Math.max(0, view.phaseEndsAt - Date.now());
+  }
+
+  function bannerFor(view) {
+    const me = view.you;
+    if (!me) return null;
+    if (!me.alive) {
+      return { tone: 'calm', text: 'You are dead. You may watch, but the living cannot hear you.' };
+    }
+    switch (view.phase) {
+      case 'night':
+        if (me.role === 'werewolf') return { tone: 'wolf', text: 'Night. Your pack is awake — choose a victim together.' };
+        if (me.role === 'doctor') return { tone: 'calm', text: 'Night. Choose someone to protect.' };
+        if (me.role === 'seer') return { tone: 'calm', text: 'Night. Look into one soul before dawn.' };
+        return { tone: 'calm', text: 'Night. You sleep — keep your eyes closed if you are playing in person.' };
+      case 'dawn': {
+        const n = view.lastNight;
+        if (!n) return { tone: 'calm', text: 'Dawn breaks.' };
+        if (!n.deaths.length) {
+          return {
+            tone: 'calm',
+            text: n.saved ? 'Dawn breaks. Somebody survived the night — the doctor was faster than the wolves.' : 'Dawn breaks. Nobody died last night.',
+          };
+        }
+        return { tone: 'wolf', text: `Dawn breaks. ${n.deaths.map((d) => d.name).join(', ')} did not survive.` };
+      }
+      case 'discuss':
+        return { tone: 'calm', text: 'Discuss. Accuse, defend, compare stories. The vote opens in a moment.' };
+      case 'vote':
+        return { tone: 'wolf', text: 'The vote is open. Choose a living player, or skip to spare everyone.' };
+      default:
+        return null;
+    }
+  }
+
+  function youCardHTML(view) {
+    const me = view.you;
+    if (!me) return '';
+    const guide = me.role ? view.roleGuide[me.role] : null;
+    const alive = me.alive;
+    const wolves = view.wolves || [];
+
+    const knowledge = (me.knowledge || []).length
+      ? `<div class="knowledge">
+           ${me.knowledge
+             .map(
+               (k) => `<div class="knowledge__item" data-wolf="${k.isWolf}">
+                 <span>${esc(k.name)}</span><b>${k.isWolf ? 'Werewolf' : 'Not a wolf'}</b>
+               </div>`
+             )
+             .join('')}
+         </div>`
+      : '';
+
+    const pack = me.role === 'werewolf'
+      ? `<div class="pack-list">
+           ${wolves
+             .map(
+               (w) => `<span class="pack-chip ${w.id === me.id ? 'is-you' : ''}">
+                 ${esc(w.name)}${w.alive ? '' : ' †'}${w.id === me.id ? ' (you)' : ''}
+               </span>`
+             )
+             .join('')}
+         </div>`
+      : '';
+
+    return `
+      <header class="card__head"><h2>${alive ? 'Your role' : 'Spectating'}</h2>
+        <span class="hint">${view.phase === 'over' ? 'Revealed' : 'Secret'}</span>
+      </header>
+      <div class="you-head">
+        <span class="seat__avatar">${initial(me.name)}</span>
+        <div>
+          <div class="you-name">${esc(me.name)}</div>
+          <div class="you-sub">${alive ? 'Alive' : 'Dead'} · ${view.day ? `Day ${view.day}` : 'Pre-game'}</div>
+        </div>
+      </div>
+      ${!guide && !view.you.role && view.phase !== 'lobby'
+        ? `<div class="you-role"><p class="you-role__text">Your role card will appear here once the round begins.</p></div>`
+        : ''}
+      ${
+        guide
+          ? `<div class="you-role">
+              <div class="you-role__title"><span class="emblem" data-role="${me.role}">${roleIcon(me.role)}</span>${esc(guide.name)}</div>
+              <p class="you-role__text">${esc(guide.description)}</p>
+              <div class="you-goal">
+                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8.4" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="3.4" stroke="currentColor" stroke-width="1.6"/></svg>
+                <span>${esc(guide.goal)}</span>
+              </div>
+              ${pack}
+              ${knowledge}
+            </div>`
+          : ''
+      }`;
+  }
+
+  function actionCardHTML(view) {
+    const me = view.you;
+    if (!me) return '';
+
+    const alivePeers = view.players.filter((p) => p.alive && p.id !== me.id);
+    const guide = me.role ? view.roleGuide[me.role] : null;
+
+    const picker = (targets, selectedId, cta) => `
+      <div class="prompt-choices">
+        ${targets
+          .map(
+            (p) => `<button type="button" class="pick-btn" data-target="${p.id}" aria-pressed="${
+              selectedId === p.id
+            }"><span class="pick-btn__avatar">${initial(p.name)}</span>${esc(p.name)}</button>`
+          )
+          .join('')}
+      </div>`;
+
+    if (!me.alive) {
+      return `<div class="prompt-title">Silence</div>
+        <p class="prompt-text">You are dead. Stay quiet — you cannot speak, vote or act. Watch, and take notes for next round.</p>`;
+    }
+
+    if (view.phase === 'night') {
+      if (me.role === 'werewolf') {
+        const votesIn = (view.wolves || []).filter((w) => w.alive && w.targetId).length;
+        const packAlive = (view.wolves || []).filter((w) => w.alive).length;
+        return `<div class="prompt-title">Choose the hunt</div>
+          <p class="prompt-text">Your pack votes in secret. The most-chosen victim falls at dawn.</p>
+          ${picker(alivePeers, me.nightAction, 'Hunt')}
+          <p class="prompt-note ${votesIn === packAlive ? 'prompt-note--live' : ''}">${
+            votesIn === packAlive ? 'The pack has chosen. Waiting for dawn…' : `${votesIn} of ${packAlive} wolves have chosen.`
+          }</p>`;
+      }
+      if (me.role === 'doctor') {
+        return `<div class="prompt-title">Protect a life</div>
+          <p class="prompt-text">You may shield one player — including yourself — from the wolves tonight. You cannot stop the vote.</p>
+          ${picker(view.players.filter((p) => p.alive), me.nightAction, 'Protect')}
+          <p class="prompt-note ${me.nightAction ? 'prompt-note--live' : ''}">${
+            me.nightAction ? 'Your patient is safe. Waiting for dawn…' : 'No one protected yet.'
+          }</p>`;
+      }
+      if (me.role === 'seer') {
+        if (me.nightAction) {
+          return `<div class="prompt-title">The vision fades</div>
+            <p class="prompt-text">You have used your sight tonight. Dawn is coming — think about who to trust with the truth.</p>`;
+        }
+        return `<div class="prompt-title">Look into the dark</div>
+          <p class="prompt-text">Choose one player to investigate. You will learn whether they are a werewolf. One look per night.</p>
+          ${picker(alivePeers, me.nightAction, 'Investigate')}`;
+      }
+      return `<div class="prompt-title">You sleep</div>
+        <p class="prompt-text">You have no night action. Close your eyes, keep your ears open, and trust the wrong person at your peril.</p>
+        <p class="prompt-note">Dawn is coming.</p>`;
+    }
+
+    if (view.phase === 'vote') {
+      const votes = view.voteStats;
+      return `<div class="prompt-title">Cast your vote</div>
+        <p class="prompt-text">Who leaves the village? The most votes is banished. A tie spares everyone.</p>
+        ${picker(alivePeers, me.vote, 'Vote')}
+        <div class="prompt-choices" style="grid-template-columns:1fr">
+          <button type="button" class="pick-btn" data-target="skip" aria-pressed="${me.vote === 'skip'}">
+            <span class="pick-btn__avatar">–</span>Skip the vote
+          </button>
+        </div>
+        <p class="prompt-note ${votes.votedCount === votes.livingCount ? 'prompt-note--live' : ''}">${
+          me.vote ? `Your vote is in. ${votes.votedCount} of ${votes.livingCount} have voted.` : `${votes.votedCount} of ${votes.livingCount} have voted.`
+        }</p>`;
+    }
+
+    if (view.phase === 'discuss') {
+      return `<div class="prompt-title">Talk it out</div>
+        <p class="prompt-text">Ask hard questions. Who was quiet at dawn? Who is too quick to accuse?</p>
+        <p class="prompt-note">The vote opens when the discussion timer ends.</p>`;
+    }
+
+    if (view.phase === 'dawn') {
+      const n = view.lastNight;
+      const lines = n && n.deaths.length
+        ? n.deaths.map((d) => `${esc(d.name)} was a ${esc(view.roleGuide[d.role].name)}.`).join(' ')
+        : 'Nobody died in the night.';
+      return `<div class="prompt-title">The dawn report</div>
+        <p class="prompt-text">${lines}</p>
+        <p class="prompt-note">Discussion begins in a moment.</p>`;
+    }
+
+    if (view.phase === 'reveal' && guide) {
+      return `<div class="prompt-title">${esc(guide.name)}</div>
+        <p class="prompt-text">Read your role carefully. The night begins shortly.</p>`;
+    }
+
+    return `<div class="prompt-title">${esc(PHASES[view.phase]?.label || 'Wait')}</div>
+      <p class="prompt-text">${esc(PHASES[view.phase]?.note || 'Hold tight.')}</p>`;
+  }
+
+  function gameHTML(view) {
+    const me = view.you;
+    const phase = PHASES[view.phase] || PHASES.lobby;
+    const banner = bannerFor(view);
+    const targetable =
+      me &&
+      me.alive &&
+      ((view.phase === 'night' && ['werewolf', 'doctor'].includes(me.role)) || view.phase === 'vote');
+    const cta = view.phase === 'vote' ? 'Vote' : me?.role === 'doctor' ? 'Protect' : 'Hunt';
+    const showVotes = ['vote', 'verdict'].includes(view.phase);
+
+    const boardHint = !me
+      ? ''
+      : !me.alive
+        ? 'You are spectating'
+        : view.phase === 'vote'
+          ? 'Tap a player to vote'
+          : view.phase === 'night' && ['werewolf', 'doctor'].includes(me.role)
+            ? 'Tap a player to choose'
+            : `${view.players.filter((p) => p.alive).length} alive`;
+
+    const timer = view.phaseEndsAt ? `<span>${Math.ceil(timeLeft(view) / 1000)}s</span>` : '';
+
+    const votesDisabled = !me || !me.alive || view.phase !== 'vote';
+
+    return `
+      <section class="game game--playing">
+        <div class="game__head game__head--compact">
+          <div class="phase-line">
+            <span class="phase-badge">${esc(phase.label)}</span>
+            <span class="phase-meta">${view.day ? `Day ${view.day}` : esc(phase.note)}</span>
+          </div>
+          <div class="timer ${timeLeft(view) !== null && timeLeft(view) < 12000 ? 'is-urgent' : ''}" id="timer">
+            <svg class="timer__ring" viewBox="0 0 44 44" aria-hidden="true">
+              <circle class="timer__track" cx="22" cy="22" r="19"></circle>
+              <circle class="timer__bar" id="timerBar" cx="22" cy="22" r="19"></circle>
+            </svg>
+            <span class="timer__value" id="timerValue">${timer ? Math.ceil(timeLeft(view) / 1000) : '—'}</span>
+          </div>
+          <div class="code-block code-block--mini">
+            <span class="code-block__label">Code</span>
+            <strong>${esc(view.code)}</strong>
+          </div>
+        </div>
+
+        ${banner ? `<div class="banner" data-tone="${banner.tone}">${esc(banner.text)}</div>` : ''}
+
+        <div class="game__grid game__grid--playing">
+          <aside class="stack">
+            <section class="card card--you">${youCardHTML(view)}</section>
+            <section class="card card--prompt">${actionCardHTML(view)}</section>
+          </aside>
+
+          <section class="card card--board">
+            <header class="card__head">
+              <h2>Village <span class="count">${view.players.filter((p) => p.alive).length}</span></h2>
+              <span class="hint">${boardHint}</span>
+            </header>
+            <ul class="seat-list seat-list--board">
+              ${view.players
+                .map((p) =>
+                  seatHTML(p, {
+                    me: p.isYou,
+                    targetable: !!targetable && p.alive && !p.isYou,
+                    selected: (me?.nightAction === p.id) || (me?.vote === p.id),
+                    cta,
+                    showVotes,
+                    voteTotal: view.players.filter((x) => x.alive).length,
+                    roleGuide: view.roleGuide,
+                  })
+                )
+                .join('')}
+            </ul>
+            <div class="board-foot">
+              <span class="hint">${
+                view.phase === 'vote'
+                  ? `${view.voteStats.votedCount} of ${view.voteStats.livingCount} votes cast`
+                  : view.phase === 'night'
+                    ? 'Night actions are hidden from the village'
+                    : 'Roles are revealed only in death'
+              }</span>
+              ${
+                me && me.id === view.hostId && ['dawn', 'discuss'].includes(view.phase)
+                  ? `<button class="btn btn--ghost btn--sm" data-act="skip" type="button">Skip ahead</button>`
+                  : ''
+              }
+              ${
+                me && me.alive && view.phase === 'vote'
+                  ? `<button class="btn btn--secondary btn--sm" data-act="skip-vote" type="button" ${
+                      me.vote === 'skip' ? 'aria-pressed="true"' : ''
+                    }>Skip vote</button>`
+                  : ''
+              }
+            </div>
+          </section>
+
+          <aside class="stack">
+            <section class="card card--log">
+              <header class="card__head"><h2>Dawn report</h2></header>
+              <ol class="log-list">${logHTML(view.log)}</ol>
+            </section>
+            <section class="card card--chat">
+              <header class="card__head">
+                <h2>Table talk</h2>
+                <span class="hint">${!me?.alive && view.phase !== 'over' ? 'Dead silent' : ['night', 'reveal'].includes(view.phase) ? 'Muted at night' : 'Open'}</span>
+              </header>
+              <div class="chat-scroll chat-scroll--short" id="gameChat">${chatHTML(view.chat, me?.id)}</div>
+              <form class="chat-form ${me && !me.canSpeak ? 'is-muted' : ''}" data-act="chat" data-channel="game">
+                <input class="input" id="gameChatInput" maxlength="240" placeholder="${
+                  me && me.canSpeak ? 'Say something…' : 'You cannot speak right now'
+                }" autocomplete="off" ${me && me.canSpeak ? '' : 'disabled'} />
+                <button class="btn btn--primary btn--sm" type="submit" ${me && me.canSpeak ? '' : 'disabled'}>Send</button>
+              </form>
+            </section>
+          </aside>
+        </div>
+      </section>`;
+  }
+
+  /* ---------------------------- overlays -------------------------- */
+
+  function renderOverlays() {
+    const root = $('#overlays') || createOverlayRoot();
+    const view = S.view;
+    root.innerHTML = '';
+    if (!view) return;
+    const me = view.you;
+
+    if (view.phase === 'reveal' && me && me.role && !S.revealAck) {
+      root.insertAdjacentHTML('beforeend', revealHTML(view));
+    }
+    if (view.phase === 'verdict' && view.lastVerdict) {
+      root.insertAdjacentHTML('beforeend', verdictHTML(view));
+    }
+    if (view.phase === 'over') {
+      root.insertAdjacentHTML('beforeend', overHTML(view));
+    }
+  }
+
+  function createOverlayRoot() {
+    const el = document.createElement('div');
+    el.id = 'overlays';
+    document.body.appendChild(el);
+    return el;
+  }
+
+  function revealHTML(view) {
+    const me = view.you;
+    const guide = view.roleGuide[me.role];
+    const isWolf = me.role === 'werewolf';
+    const pack = view.wolves || [];
+    const others = pack.filter((w) => w.id !== me.id);
+
+    return `
+      <section class="overlay reveal">
+        <div class="reveal__card">
+          <p class="eyebrow" id="revealEyebrow">${isWolf ? 'The pack' : 'Your role'}</p>
+          <div class="role-emblem" data-role="${me.role}">${roleIcon(me.role)}</div>
+          <h1 class="reveal__name">${esc(guide.name)}</h1>
+          <p class="reveal__tagline">${esc(guide.tagline)}</p>
+          <p class="reveal__desc">${esc(guide.description)}</p>
+          <div class="reveal__goal">
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="8.4" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="3.4" stroke="currentColor" stroke-width="1.6"/></svg>
+            <span>${esc(guide.goal)}</span>
+          </div>
+          ${
+            isWolf
+              ? `<div class="reveal__pack">
+                   <strong>Your fellow ${others.length === 1 ? 'wolf' : 'wolves'}</strong>
+                   ${others.length ? others.map((w) => esc(w.name)).join(' · ') : 'You are the only werewolf. Trust no one.'}
+                 </div>`
+              : ''
+          }
+          <div class="reveal__foot">
+            <button class="btn btn--primary btn--lg" data-act="reveal-ack" type="button">Got it — begin the night</button>
+            <span class="hint">Role cards stay on the board all game.</span>
+          </div>
+        </div>
+      </section>`;
+  }
+
+  function verdictHTML(view) {
+    const v = view.lastVerdict;
+    const guide = v.eliminated ? view.roleGuide[v.eliminated.role] : null;
+    const byTarget = new Map();
+    for (const b of v.ballots) {
+      const key = b.targetId;
+      if (!byTarget.has(key)) byTarget.set(key, []);
+      byTarget.get(key).push(b.voterName);
+    }
+    const nameFor = (id) =>
+      id === 'skip' ? 'Skip' : view.players.find((p) => p.id === id)?.name || 'Unknown';
+
+    return `
+      <section class="overlay verdict">
+        <div class="verdict__card">
+          <p class="eyebrow">Day ${v.day} · the village has spoken</p>
+          <h1 class="verdict__title">${esc(v.reason)}</h1>
+          ${
+            v.eliminated
+              ? `<div class="verdict__reveal">
+                   <div class="banished">
+                     <span class="banished__avatar">${initial(v.eliminated.name)}</span>
+                     <span class="banished__name">${esc(v.eliminated.name)}</span>
+                     <span class="seat__role" data-team="${guide.team}">${esc(guide.name)}</span>
+                   </div>
+                 </div>`
+              : ''
+          }
+          <div class="ballots">
+            ${
+              v.ballots.length
+                ? [...byTarget.entries()]
+                    .map(
+                      ([targetId, voters]) => `
+                  <div class="ballot">
+                    <b>${esc(nameFor(targetId))}</b>
+                    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h13m-4-5 5 5-5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    <span>${voters.map((n) => esc(n)).join(', ')}</span>
+                  </div>`
+                    )
+                    .join('')
+                : '<p class="hint">No votes were cast.</p>'
+            }
+          </div>
+          <p class="hint" style="margin-top:20px">Night falls in ${Math.max(1, Math.ceil((view.phaseEndsAt - Date.now()) / 1000))}s…</p>
+        </div>
+      </section>`;
+  }
+
+  function overHTML(view) {
+    const me = view.you;
+    const wolves = view.players.filter((p) => p.role === 'werewolf');
+    const village = view.players.filter((p) => p.role && p.role !== 'werewolf');
+    const iWon = me && me.role && (view.winner === 'werewolf' ? me.role === 'werewolf' : me.role !== 'werewolf');
+    const isHost = me && me.id === view.hostId;
+
+    const column = (title, list, win, teamRole) => `
+      <div class="team-col ${win ? 'is-win' : ''}">
+        <div class="team-col__head">${title} ${win ? '<span>Victory</span>' : ''}</div>
+        <ul>
+          ${list
+            .map(
+              (p) => `<li data-role="${teamRole}"><i>${initial(p.name)}</i>${esc(p.name)}${
+                p.isYou ? ' <span class="tag tag--you">You</span>' : ''
+              }<b>${esc(view.roleGuide[p.role]?.name || '')}${p.alive ? '' : ' · dead'}</b></li>`
+            )
+            .join('')}
+        </ul>
+      </div>`;
+
+    return `
+      <section class="overlay gameover">
+        <div class="gameover__card">
+          <p class="eyebrow">${iWon ? 'You won' : me ? 'You lost' : 'Game over'}</p>
+          <h1 class="gameover__title">${
+            view.winner === 'werewolf' ? 'The wolves <em>won</em>.' : 'The village <em>survives</em>.'
+          }</h1>
+          <p class="gameover__sub">${
+            view.winner === 'werewolf'
+              ? 'The werewolves outnumbered the village. Every secret is out now.'
+              : 'Every werewolf was found and banished. The village can sleep.'
+          }</p>
+          <div class="gameover__split">
+            ${column('Werewolves', wolves, view.winner === 'werewolf', 'werewolf')}
+            ${column('Village', village, view.winner === 'village', 'village')}
+          </div>
+          <div class="gameover__actions">
+            ${
+              isHost
+                ? `<button class="btn btn--primary" data-act="rematch" type="button">Play again</button>`
+                : '<span class="hint" style="align-self:center">Waiting for the host to start another round…</span>'
+            }
+            <button class="btn btn--ghost" data-act="leave" type="button">Leave table</button>
+          </div>
+        </div>
+      </section>`;
+  }
+
+  /* ------------------------------ timers -------------------------- */
+
+  setInterval(() => {
+    const view = S.view;
+    if (!view || !view.phaseEndsAt) return;
+    const remaining = timeLeft(view);
+    const secondsLeft = Math.ceil(remaining / 1000);
+    const value = $('#timerValue');
+    const bar = $('#timerBar');
+    const timer = $('#timer');
+    if (value) value.textContent = String(Math.max(0, secondsLeft));
+    if (bar) {
+      const duration = (view.phaseDuration || 30) * 1000;
+      const progress = Math.min(1, Math.max(0, remaining / duration));
+      const circumference = 2 * Math.PI * 19;
+      bar.style.strokeDashoffset = String(circumference * (1 - progress));
+    }
+    if (timer) timer.classList.toggle('is-urgent', remaining < 12000);
+    const verdictHint = document.querySelector('.verdict__card .hint');
+    if (verdictHint && view.phase === 'verdict') {
+      verdictHint.textContent = `Night falls in ${Math.max(1, secondsLeft)}s…`;
+    }
+  }, 250);
+
+  /* ------------------------------ socket -------------------------- */
+
+  socket.on('connect', () => {
+    S.connected = true;
+    if (S.session) {
+      socket.emit('lobby:resume', { code: S.session.code, token: S.session.token }, (res) => {
+        if (res && res.ok) {
+          S.session = { ...S.session, ...res.session };
+          saveSession(S.session);
+        } else if (res && res.error === 'lost') {
+          saveSession(null);
+          S.view = null;
+          render();
+          toast('That table has closed.', 'info');
+        }
+      });
+    }
+  });
+
+  socket.on('disconnect', () => {
+    S.connected = false;
+  });
+
+  socket.on('state', (view) => {
+    if (!view) return;
+    if (view.phase !== S.lastPhase) {
+      if (view.phase === 'reveal') S.revealAck = false;
+      S.lastPhase = view.phase;
+    }
+    if (view.you && view.you.role !== S.lastRole) {
+      if (view.you.role && view.phase === 'reveal') S.revealAck = false;
+      S.lastRole = view.you.role;
+    }
+    S.view = view;
+    S.ready = true;
+    if (S.session && S.session.code !== view.code) {
+      saveSession({ ...S.session, code: view.code });
+    }
+    render();
+  });
+
+  socket.on('stats', (stats) => {
+    S.stats = stats || S.stats;
+    updateStats();
+  });
+
+  socket.on('presence', (presence) => {
+    if (presence && S.view && presence.code === S.view.code) {
+      S.stats = { ...S.stats, players: presence.connected };
+      updateStats();
+    }
+  });
+
+  socket.on('error:toast', (message) => toast(message, 'error'));
+
+  socket.on('session:replaced', () => {
+    toast('This seat was opened in another tab.', 'info');
+    saveSession(null);
+    S.view = null;
+    render();
+  });
+
+  /* ------------------------------ actions ------------------------- */
+
+  function myName() {
+    const field = $('#homeName');
+    const value = (field ? field.value : S.drafts.homeName || localStorage.getItem(NAME_KEY) || '').trim();
+    return value;
+  }
+
+  async function createLobby() {
+    const name = myName();
+    if (!name) {
+      showHomeError('Enter a name so people know who they are talking to.');
+      $('#homeName')?.focus();
+      return;
+    }
+    localStorage.setItem(NAME_KEY, name);
+    const res = await call('lobby:create', { name });
+    if (res.ok && res.session) {
+      saveSession({ code: res.session.code, token: res.session.token, name: res.session.name });
+      history.replaceState({}, '', `/?lobby=${res.session.code}`);
+    }
+  }
+
+  async function joinLobby(codeRaw) {
+    const code = String(codeRaw || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    if (code.length < 4) {
+      showHomeError('Lobby codes are four characters.');
+      $('#joinCode')?.focus();
+      return;
+    }
+    const name = myName();
+    if (!name) {
+      showHomeError('Enter a name before you join.');
+      $('#homeName')?.focus();
+      return;
+    }
+    localStorage.setItem(NAME_KEY, name);
+    const res = await call('lobby:join', { code, name });
+    if (res.ok && res.session) {
+      saveSession({ code: res.session.code, token: res.session.token, name: res.session.name });
+      history.replaceState({}, '', `/?lobby=${res.session.code}`);
+    }
+  }
+
+  function showHomeError(message) {
+    const el = $('#homeError');
+    if (!el) return toast(message, 'error');
+    el.textContent = message;
+    el.hidden = false;
+  }
+
+  async function copy(text, message) {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(message, 'success');
+    } catch {
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.appendChild(area);
+      area.select();
+      try {
+        document.execCommand('copy');
+        toast(message, 'success');
+      } catch {
+        toast(text, 'info');
+      }
+      area.remove();
+    }
+  }
+
+  document.addEventListener('click', async (event) => {
+    const copyBtn = event.target.closest('[data-act="copy-code"], [data-act="copy-link"]');
+    if (copyBtn && S.view) {
+      const isLink = copyBtn.dataset.act === 'copy-link';
+      const link = `${location.origin}/join/${S.view.code}`;
+      copy(isLink ? link : S.view.code, isLink ? 'Invite link copied.' : 'Lobby code copied.');
+      return;
+    }
+
+    const action = event.target.closest('[data-act]');
+    if (action) {
+      const act = action.dataset.act;
+      if (act === 'create') return createLobby();
+      if (act === 'start') {
+        action.disabled = true;
+        const res = await call('lobby:start');
+        if (!res.ok) action.disabled = false;
+        return;
+      }
+      if (act === 'rematch') return call('lobby:rematch');
+      if (act === 'skip') return call('game:skip');
+      if (act === 'skip-vote') return call('game:vote', { targetId: 'skip' });
+      if (act === 'leave') {
+        await call('lobby:leave');
+        saveSession(null);
+        S.view = null;
+        history.replaceState({}, '', '/');
+        render();
+        return;
+      }
+      if (act === 'reveal-ack') {
+        S.revealAck = true;
+        renderOverlays();
+        return;
+      }
+      if (act === 'settings') {
+        const key = action.dataset.key;
+        const delta = Number(action.dataset.delta);
+        const current = Number(S.view?.settings?.[key]) || 0;
+        const patch = { [key]: Math.max(0, current + delta) };
+        return call('lobby:settings', patch);
+      }
+      if (act === 'close-modal') {
+        $('#howToModal').hidden = true;
+        return;
+      }
+    }
+
+    const target = event.target.closest('[data-target]');
+    if (target && S.view) {
+      const targetId = target.dataset.target;
+      const me = S.view.you;
+      if (!me || !me.alive) return;
+      if (S.view.phase === 'vote') {
+        if (me.vote === targetId) return;
+        return call('game:vote', { targetId });
+      }
+      if (S.view.phase === 'night') {
+        if (me.nightAction === targetId) return;
+        if (me.role === 'seer' && me.nightAction) return;
+        return call('game:nightAction', { targetId });
+      }
+    }
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      $('#howToModal').hidden = true;
+      return;
+    }
+    if (event.key === 'Enter' || event.key === ' ') {
+      const target = event.target.closest('[data-target]');
+      if (target && target.tagName !== 'INPUT') {
+        event.preventDefault();
+        target.click();
+      }
+    }
+  });
+
+  document.addEventListener('submit', (event) => {
+    const form = event.target;
+    if (form.id === 'joinForm') {
+      event.preventDefault();
+      joinLobby($('#joinCode')?.value);
+      return;
+    }
+    if (form.matches('form[data-act="chat"]')) {
+      event.preventDefault();
+      const input = form.querySelector('input');
+      if (!input || input.disabled) return;
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = '';
+      S.drafts[input.id] = '';
+      call('chat:send', { text });
+    }
+  });
+
+  document.addEventListener('input', (event) => {
+    const el = event.target;
+    if (el.id === 'joinCode') {
+      const cleaned = el.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+      el.value = cleaned;
+      S.drafts.joinCode = cleaned;
+      const err = $('#homeError');
+      if (err) err.hidden = true;
+    }
+  });
+
+  document.addEventListener(
+    'scroll',
+    (event) => {
+      const box = event.target;
+      if (!box.classList || !box.classList.contains('chat-scroll')) return;
+      const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+      box.dataset.scrolled = nearBottom ? '' : 'away';
+    },
+    true
+  );
+
+  /* ------------------------------ misc ---------------------------- */
+
+  $('#howToBtn').addEventListener('click', () => {
+    $('#howToBody').innerHTML = howToHTML();
+    $('#howToModal').hidden = false;
+  });
+
+  $('#howToModal').addEventListener('click', (event) => {
+    if (event.target.closest('[data-close]')) $('#howToModal').hidden = true;
+  });
+
+  $('#brand').addEventListener('click', async (event) => {
+    if (!S.view) return;
+    event.preventDefault();
+    if (!confirm('Leave this table and return home?')) return;
+    await call('lobby:leave');
+    saveSession(null);
+    S.view = null;
+    history.replaceState({}, '', '/');
+    render();
+  });
+
+  function howToHTML() {
+    return `
+      <h3>The idea</h3>
+      <p>Most players are villagers. A few are <b>werewolves</b> hiding among them. Each night the wolves kill someone; each day the village argues and votes one player out. The wolves win once they equal or outnumber the village. The village wins when every wolf is gone.</p>
+      <h3>The loop</h3>
+      <ul>
+        <li><b>Night</b> — wolves pick a victim, the doctor may protect someone, the seer may investigate one player. Villagers sleep.</li>
+        <li><b>Dawn</b> — deaths are announced. Roles of the dead are revealed, so information is costly but real.</li>
+        <li><b>Discussion</b> — talk in the table chat. Make a case, question alibis.</li>
+        <li><b>Vote</b> — everyone living votes. Most votes is banished; a tie spares everyone. Skipping is allowed.</li>
+      </ul>
+      <h3>The roles</h3>
+      <ul>
+        <li><b>Werewolf</b> — kills each night, knows the pack, lies by day.</li>
+        <li><b>Seer</b> — learns one player's true nature each night.</li>
+        <li><b>Doctor</b> — protects one player from the wolves each night.</li>
+        <li><b>Villager</b> — no power. Only your read on people.</li>
+      </ul>
+      <h3>Tips</h3>
+      <ul>
+        <li>Say something early. Silence is suspicious and also boring.</li>
+        <li>A seer who reveals too soon becomes tonight's victim.</li>
+        <li>Count the numbers. When wolves are close to parity, a wrong vote loses the game.</li>
+      </ul>
+      <h3>In person</h3>
+      <p>Everyone plays on their own phone or laptop and looks at their role card. If you are together in a room, keep reactions to yourself at night — the app handles the secret choices.</p>`;
+  }
+
+  /* --------------------------- boot / routes ---------------------- */
+
+  function bootRoute() {
+    const match = location.pathname.match(/^\/join\/([A-Za-z0-9]{4,6})/);
+    const fromQuery = new URLSearchParams(location.search).get('lobby');
+    const code = (match ? match[1] : fromQuery || '').toUpperCase();
+    if (code && !S.session) {
+      const field = $('#joinCode');
+      if (field) {
+        field.value = code;
+        S.drafts.joinCode = code;
+      }
+    }
+    const savedName = localStorage.getItem(NAME_KEY);
+    if (savedName) S.drafts.homeName = savedName;
+  }
+
+  render();
+  bootRoute();
+  render();
+  updateStats();
+
+  window.addEventListener('beforeunload', () => {
+    socket.emit('lobby:leave');
+  });
+})();

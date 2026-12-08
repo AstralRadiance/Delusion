@@ -1,0 +1,25 @@
+{
+  "name": "delusion",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Delusion — a real-time social deduction game. Find the werewolves hiding among you.",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node test/engine.test.js && node test/ui.test.js",
+    "test:engine": "node test/engine.test.js",
+    "test:ui": "node test/ui.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "jsdom": "^31.0.1",
+    "socket.io-client": "^4.8.4"
+  }
+}
