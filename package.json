@@ -7,9 +7,13 @@
   "scripts": {
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
-    "test": "node test/engine.test.js && node test/ui.test.js",
+    "build:static": "node scripts/build-static.js",
+    "serve:static": "npx --yes serve dist -l 4173",
+    "test": "node test/bots.test.js && node test/engine.test.js && node test/ui.test.js && npm run build:static && node test/static.test.js",
+    "test:bots": "node test/bots.test.js",
     "test:engine": "node test/engine.test.js",
-    "test:ui": "node test/ui.test.js"
+    "test:ui": "node test/ui.test.js",
+    "test:static": "node test/static.test.js"
   },
   "engines": {
     "node": ">=18"

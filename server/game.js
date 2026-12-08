@@ -104,8 +104,10 @@ function topPick(counts) {
 
 function suggestedRoles(playerCount) {
   return {
-    werewolf: playerCount >= 11 ? 3 : playerCount >= 6 ? 2 : 1,
-    doctor: playerCount >= 5 ? 1 : 0,
+    werewolf: playerCount >= 11 ? 3 : playerCount >= 7 ? 2 : 1,
+    // Five players is the tightest table: one wolf, one seer, no doctor. With
+    // a doctor at this size the seer is simply unkillable and the game tilts.
+    doctor: playerCount >= 6 ? 1 : 0,
     seer: playerCount >= 5 ? 1 : 0,
   };
 }
@@ -113,9 +115,14 @@ function suggestedRoles(playerCount) {
 /* ----------------------------- Game ------------------------------- */
 
 class Game {
-  constructor(code) {
+  /**
+   * @param {string} code lobby code
+   * @param {{ now?: () => number }} [options] injected clock (tests/simulations)
+   */
+  constructor(code, options = {}) {
     this.code = code;
-    this.createdAt = Date.now();
+    this.now = typeof options.now === 'function' ? options.now : Date.now;
+    this.createdAt = this.now();
     this.players = new Map(); // id -> player
     this.hostId = null;
     this.phase = 'lobby';
@@ -125,6 +132,9 @@ class Game {
     this.settings = { maxPlayers: MAX_PLAYERS, ...suggestedRoles(0) };
     this.customRoles = false;
     this.chat = [];
+    this.claims = [];
+    this.accusations = [];
+    this.history = [];
     this.lastNight = null;
     this.lastVerdict = null;
     this.log = [];
@@ -137,6 +147,14 @@ class Game {
     return [...this.players.values()].filter((p) => p.connected);
   }
 
+  get humanPlayers() {
+    return [...this.players.values()].filter((p) => !p.bot);
+  }
+
+  get bots() {
+    return [...this.players.values()].filter((p) => p.bot);
+  }
+
   get living() {
     return [...this.players.values()].filter((p) => p.alive);
   }
@@ -145,7 +163,7 @@ class Game {
     return this.living.filter((p) => p.role === 'werewolf');
   }
 
-  addPlayer({ name, token = null }) {
+  addPlayer({ name, token = null, bot = false }) {
     if (this.phase !== 'lobby') return { error: 'This game has already started.' };
 
     // Rejoin with an existing token (e.g. a page refresh).
@@ -179,12 +197,15 @@ class Game {
       nightAction: null,
       vote: null,
       disconnectedAt: null,
+      bot: !!bot,
+      claim: null,
+      botMemory: null,
     };
 
     this.players.set(player.id, player);
     if (!this.hostId) this.hostId = player.id;
     this.suggestRoles();
-    this.pushLog(`${player.name} joined the lobby.`, 'join');
+    this.pushLog(`${player.name} ${player.bot ? 'took a seat (bot)' : 'joined the lobby'}.`, 'join');
     return { player };
   }
 
@@ -206,7 +227,7 @@ class Game {
     if (!player) return null;
     player.connected = false;
     player.socketId = null;
-    player.disconnectedAt = Date.now();
+    player.disconnectedAt = this.now();
 
     if (this.phase === 'lobby' && remove) {
       this.players.delete(player.id);
@@ -218,7 +239,7 @@ class Game {
   }
 
   /** Drops long-gone seats from a lobby. Returns true if anything changed. */
-  sweep(now = Date.now()) {
+  sweep(now = this.now()) {
     if (this.phase !== 'lobby') return false;
     let changed = false;
     for (const player of [...this.players.values()]) {
@@ -300,6 +321,7 @@ class Game {
     if (werewolf < 1) return 'You need at least one werewolf.';
     if (werewolf >= count - werewolf) return 'Werewolves must be outnumbered by the village.';
     if (werewolf + doctor + seer > count) return 'Too many special roles for this many players.';
+    if (count - werewolf - doctor - seer < 1) return 'Leave at least one plain villager in the game.';
     return null;
   }
 
@@ -318,6 +340,9 @@ class Game {
     const dealt = shuffle(roles).slice(0, this.players.size);
     let index = 0;
     for (const player of this.players.values()) {
+      if (player.bot) player.connected = true;
+      player.claim = null;
+      player.botMemory = null;
       player.alive = true;
       player.role = dealt[index++];
       player.roleRevealed = false;
@@ -338,10 +363,13 @@ class Game {
   }
 
   enterPhase(phase) {
+    this.recordHistory();
+    if (phase === 'night') this.addHistory({ type: 'night', day: this.day });
+    if (phase === 'vote') this.addHistory({ type: 'day', day: this.day });
     this.phase = phase;
-    const length = PHASE_LENGTHS[phase] || 0;
+    const length = this.phaseLength(phase);
     this.phaseDuration = length;
-    this.phaseEndsAt = length ? Date.now() + length * 1000 : null;
+    this.phaseEndsAt = length ? this.now() + length * 1000 : null;
 
     if (phase === 'night') {
       for (const p of this.players.values()) p.nightAction = null;
@@ -352,8 +380,30 @@ class Game {
     }
   }
 
+  /**
+   * Small tables (and solo tables full of bots) should not sit waiting on a
+   * timer, so day phases scale with how many humans are actually talking.
+   */
+  phaseLength(phase) {
+    const base = PHASE_LENGTHS[phase] || 0;
+    if (!base) return 0;
+    const humans = this.humanPlayers.length;
+    if (humans <= 1) {
+      return Math.round(base * (phase === 'discuss' ? 0.45 : phase === 'vote' ? 0.6 : 1));
+    }
+    if (this.players.size <= 6) {
+      return Math.round(base * (phase === 'discuss' ? 0.7 : 1));
+    }
+    return base;
+  }
+
+  /** Milliseconds left in the current phase (null when untimed). */
+  remainingMs(now = this.now()) {
+    return this.phaseEndsAt ? Math.max(0, this.phaseEndsAt - now) : null;
+  }
+
   /** Called by the server clock. */
-  tick(now = Date.now()) {
+  tick(now = this.now()) {
     if (this.phase === 'lobby' || this.phase === 'over') return false;
     if (this.phaseEndsAt && now >= this.phaseEndsAt) {
       this.advance();
@@ -611,10 +661,117 @@ class Game {
     this.phaseEndsAt = null;
     this.lastNight = null;
     this.lastVerdict = null;
+    this.claims = [];
+    this.accusations = [];
+    this.history = [];
+    this.chat = [];
     this.customRoles = false;
     this.suggestRoles();
     this.pushLog('Everyone returns to the lobby for another round.', 'system');
     return { ok: true };
+  }
+
+  /* ---- public history (what everyone can reason about) ---------------- */
+
+  /** Freezes the outcome of a finished night/day so bots can reason later. */
+  recordHistory() {
+    const last = this.history[this.history.length - 1];
+    if (this.phase === 'night' && last && last.type === 'night' && !last.deaths) {
+      last.deaths = this.lastNight ? this.lastNight.deaths.map((d) => d.id) : [];
+      last.saved = !!(this.lastNight && this.lastNight.saved);
+    }
+    if (this.phase === 'vote' && last && last.type === 'day' && !last.banished) {
+      last.banished = this.lastVerdict && this.lastVerdict.eliminated ? this.lastVerdict.eliminated.id : null;
+      last.tie = !!(this.lastVerdict && !this.lastVerdict.eliminated);
+    }
+  }
+
+  addHistory(entry) {
+    this.history.push({ day: this.day, ...entry });
+    if (this.history.length > 40) this.history.shift();
+  }
+
+  /** A player publicly claims a role. Bots treat claims as evidence to weigh. */
+  claimRole(playerId, role) {
+    if (!ROLES[role]) return { error: 'Unknown role.' };
+    const player = this.players.get(playerId);
+    if (!player) return { error: 'Unknown player.' };
+    if (!player.alive) return { error: 'The dead do not make claims.' };
+    if (this.phase === 'lobby') return { error: 'The game has not begun.' };
+    if (player.claim === role) return { error: 'You have already declared that.' };
+
+    player.claim = role;
+    this.claims.push({ playerId, name: player.name, role, day: this.day });
+    if (this.claims.length > 40) this.claims.shift();
+
+    const message = {
+      id: randomUUID().slice(0, 8),
+      playerId,
+      name: player.name,
+      text: `I am the ${ROLES[role].name}.`,
+      kind: 'claim',
+      role,
+      at: this.now(),
+    };
+    this.chat.push(message);
+    if (this.chat.length > 80) this.chat.splice(0, this.chat.length - 80);
+    return message;
+  }
+
+  /**
+   * A public accusation: "I think this player is a wolf". Unlike free chat this
+   * is structured, so every player (and every bot) can weigh it as evidence.
+   */
+  accuse(playerId, targetId) {
+    const player = this.players.get(playerId);
+    const target = this.players.get(targetId);
+    if (!player || !target) return { error: 'Unknown player.' };
+    if (!player.alive) return { error: 'The dead cannot accuse.' };
+    if (!target.alive) return { error: 'That player is already gone.' };
+    if (player.id === target.id) return { error: 'You cannot accuse yourself.' };
+    if (!['dawn', 'discuss', 'vote'].includes(this.phase)) {
+      return { error: 'Accusations only land in daylight.' };
+    }
+
+    this.accusations.push({ playerId, name: player.name, targetId, day: this.day, at: this.now() });
+    if (this.accusations.length > 60) this.accusations.shift();
+    this.pushLog(`${player.name} accused ${target.name}.`, 'info');
+    const message = {
+      id: randomUUID().slice(0, 8),
+      playerId,
+      name: player.name,
+      text: `I think ${target.name} is a werewolf.`,
+      kind: 'accuse',
+      targetId,
+      at: this.now(),
+    };
+    this.chat.push(message);
+    if (this.chat.length > 80) this.chat.splice(0, this.chat.length - 80);
+    return message;
+  }
+
+  /** A public "this player is clean" statement, normally from the seer. */
+  clearPlayer(playerId, targetId) {
+    const player = this.players.get(playerId);
+    const target = this.players.get(targetId);
+    if (!player || !target) return { error: 'Unknown player.' };
+    if (!player.alive) return { error: 'The dead cannot speak for the living.' };
+    if (!['dawn', 'discuss', 'vote'].includes(this.phase)) {
+      return { error: 'Save that for daylight.' };
+    }
+    if (player.claim !== 'seer') return { error: 'Only a claimed seer can clear someone publicly.' };
+    const message = {
+      id: randomUUID().slice(0, 8),
+      playerId,
+      name: player.name,
+      text: `${target.name} is not a werewolf.`,
+      kind: 'clear',
+      targetId,
+      at: this.now(),
+    };
+    this.chat.push(message);
+    if (this.chat.length > 80) this.chat.splice(0, this.chat.length - 80);
+    return message;
   }
 
   /* ---- chat --------------------------------------------------------- */
@@ -635,7 +792,8 @@ class Game {
       playerId: player.id,
       name: player.name,
       text: clean,
-      at: Date.now(),
+      kind: 'chat',
+      at: this.now(),
     };
     this.chat.push(message);
     if (this.chat.length > 80) this.chat.splice(0, this.chat.length - 80);
@@ -643,7 +801,7 @@ class Game {
   }
 
   pushLog(text, type = 'info') {
-    this.log.push({ id: randomUUID().slice(0, 8), text, type, at: Date.now() });
+    this.log.push({ id: randomUUID().slice(0, 8), text, type, at: this.now() });
     if (this.log.length > 60) this.log.splice(0, this.log.length - 60);
   }
 
@@ -681,6 +839,8 @@ class Game {
         alive: p.alive,
         connected: p.connected,
         isHost: p.id === this.hostId,
+        isBot: !!p.bot,
+        claim: p.claim,
         isYou: !!me && me.id === p.id,
         role: revealRole ? p.role : null,
         isWolf: p.role === 'werewolf',
@@ -696,13 +856,19 @@ class Game {
       day: this.day,
       phaseEndsAt: this.phaseEndsAt,
       phaseDuration: this.phaseDuration || 0,
-      serverNow: Date.now(),
+      serverNow: this.now(),
       winner: this.winner,
       hostId: this.hostId,
       settings: this.settings,
       rolePlan: this.roleSummary(),
       players,
       chat: this.chat.slice(-60),
+      claims: this.claims.slice(-30),
+      accusations: this.accusations.slice(-40),
+      history: this.history.slice(-24),
+      bots: this.players.size
+        ? [...this.players.values()].filter((p) => p.bot).map((p) => p.id)
+        : [],
       log: this.log.slice(-25),
       roleGuide: ROLES,
       lastNight: this.lastNight,

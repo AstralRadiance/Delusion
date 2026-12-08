@@ -5,6 +5,7 @@ const http = require('http');
 const express = require('express');
 const { Server } = require('socket.io');
 const { Game, MAX_PLAYERS } = require('./game');
+const { BotController, BOT_NAMES } = require('./bots');
 
 const app = express();
 const server = http.createServer(app);
@@ -14,6 +15,7 @@ const io = new Server(server, {
 
 const PORT = process.env.PORT || 3000;
 const games = new Map();
+const controllers = new Map(); // code -> BotController
 
 const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 function makeCode() {
@@ -51,13 +53,58 @@ app.use((req, res, next) => {
   res.sendFile(path.join(__dirname, '..', 'public', 'index.html'));
 });
 
+/* ----------------------------- bots ------------------------------- */
+
+function botNameFor(game) {
+  const taken = new Set([...game.players.values()].map((p) => p.name.toLowerCase()));
+  const base = BOT_NAMES.find((name) => !taken.has(name.toLowerCase()));
+  if (base) return base;
+  let n = 2;
+  while (taken.has(`bot ${n}`)) n += 1;
+  return `Bot ${n}`;
+}
+
+function addBot(game, count = 1) {
+  let added = 0;
+  for (let i = 0; i < count; i++) {
+    if (game.phase !== 'lobby') break;
+    if (game.players.size >= game.settings.maxPlayers) break;
+    const { player, error } = game.addPlayer({ name: botNameFor(game), bot: true });
+    if (error) break;
+    const bot = game.players.get(player.id);
+    bot.connected = true;
+    added += 1;
+  }
+  return added;
+}
+
+function removeBot(game) {
+  const bot = [...game.players.values()].filter((p) => p.bot).pop();
+  if (!bot || game.phase !== 'lobby') return false;
+  game.players.delete(bot.id);
+  game.pushLog(`${bot.name} left the lobby.`, 'leave');
+  game.suggestRoles();
+  return true;
+}
+
 /* --------------------------- sockets ----------------------------- */
 
 function roomOf(game) {
   return `game:${game.code}`;
 }
 
+function controllerFor(game) {
+  let controller = controllers.get(game.code);
+  if (!controller) {
+    controller = new BotController(game, { log: (line) => console.log(`[${game.code}] ${line}`) });
+    controllers.set(game.code, controller);
+  }
+  return controller;
+}
+
 function broadcast(game) {
+  // Bots only ever see views, exactly like a human socket would.
+  if (game.bots.length) controllerFor(game).tick();
   for (const player of game.players.values()) {
     if (!player.socketId) continue;
     io.to(player.socketId).emit('state', game.viewFor(player.id));
@@ -163,6 +210,39 @@ io.on('connection', (socket) => {
     });
   });
 
+  socket.on('lobby:addBots', ({ count = 1 } = {}, ack) => {
+    withGame(socket, (game, player) => {
+      if (!game || !player) return respond(ack, fail('You are not in a lobby.'));
+      if (player.id !== game.hostId) return respond(ack, fail('Only the host can add bots.'));
+      if (game.phase !== 'lobby') return respond(ack, fail('Bots can only join the lobby.'));
+      const wanted = Math.max(1, Math.min(Number(count) || 1, game.settings.maxPlayers - game.players.size));
+      const added = addBot(game, wanted);
+      if (!added) return respond(ack, fail('The lobby is full.'));
+      broadcast(game);
+      respond(ack, { ok: true, added });
+    });
+  });
+
+  socket.on('lobby:removeBot', (_payload, ack) => {
+    withGame(socket, (game, player) => {
+      if (!game || !player) return respond(ack, fail('You are not in a lobby.'));
+      if (player.id !== game.hostId) return respond(ack, fail('Only the host can remove bots.'));
+      if (!removeBot(game)) return respond(ack, fail('There is no bot to remove.'));
+      broadcast(game);
+      respond(ack, { ok: true });
+    });
+  });
+
+  socket.on('player:claim', ({ role } = {}, ack) => {
+    withGame(socket, (game, player) => {
+      if (!game || !player) return respond(ack, fail('You are not in a lobby.'));
+      const message = game.claimRole(player.id, role);
+      if (message && message.error) return respond(ack, fail(message.error));
+      broadcast(game);
+      respond(ack, { ok: true });
+    });
+  });
+
   socket.on('lobby:start', (_payload, ack) => {
     withGame(socket, (game, player) => {
       if (!game || !player) return respond(ack, fail('You are not in a lobby.'));
@@ -178,6 +258,7 @@ io.on('connection', (socket) => {
       if (!game || !player) return respond(ack, fail('You are not in a lobby.'));
       const result = game.rematch(player.id);
       if (result.error) return respond(ack, fail(result.error));
+      controllers.delete(game.code);
       broadcast(game);
       respond(ack, { ok: true });
     });
@@ -235,31 +316,49 @@ io.on('connection', (socket) => {
 
 /* ------------------------- housekeeping -------------------------- */
 
+const humanConnections = (game) =>
+  [...game.players.values()].filter((p) => !p.bot && p.connected).length;
+
 function maybeReap(game) {
-  const connected = game.connectedPlayers.length;
-  if (connected > 0) return;
+  if (humanConnections(game) > 0) return;
   // Emptied lobbies go away immediately; abandoned games linger briefly for reconnects.
   if (game.phase === 'lobby') {
     games.delete(game.code);
+    controllers.delete(game.code);
     return;
   }
   setTimeout(() => {
-    if (game.connectedPlayers.length === 0) games.delete(game.code);
+    if (humanConnections(game) === 0) {
+      games.delete(game.code);
+      controllers.delete(game.code);
+    }
   }, 1000 * 60 * 5).unref?.();
 }
 
-// One clock drives every game; broadcast only on phase changes.
+// One clock drives every game. Bots act on their own schedule, and we only
+// push a full broadcast when something actually changed.
 setInterval(() => {
   for (const game of games.values()) {
-    if (game.tick()) broadcast(game);
+    let changed = game.tick();
+    if (game.bots.length) {
+      const before = game.phase;
+      const controller = controllerFor(game);
+      const queuedBefore = controller.busy;
+      controller.tick();
+      if (game.phase !== before) changed = true;
+      if (!queuedBefore && controller.busy) changed = true;
+      // Voting bots change the tally, so refresh the board as they go.
+      if (controller.busy && game.phase === 'vote') changed = true;
+    }
+    if (changed) broadcast(game);
   }
 }, 250).unref?.();
 
 setInterval(() => {
   for (const game of games.values()) {
-    const connected = game.connectedPlayers.length;
-    if (connected === 0 && game.phase === 'lobby') {
+    if (humanConnections(game) === 0 && game.phase === 'lobby') {
       games.delete(game.code);
+      controllers.delete(game.code);
       continue;
     }
     if (game.sweep()) broadcast(game);

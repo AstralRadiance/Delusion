@@ -204,6 +204,16 @@
               <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 12h14m-5-6 6 6-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
             </button>
           </div>
+          <button class="quickplay" data-act="solo" type="button">
+            <span class="quickplay__icon">
+              <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="7" width="16" height="12" rx="4" stroke="currentColor" stroke-width="1.6"/><path d="M12 3.5v3M9 13h6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+            </span>
+            <span>
+              <b>Play solo against bots</b>
+              <span>Instant game — five seats, three bots that reason, accuse and vote.</span>
+            </span>
+            <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" class="quickplay__arrow"><path d="M5 12h14m-5-6 6 6-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
 
           <form class="join-row" id="joinForm" autocomplete="off">
             <div class="field">
@@ -271,6 +281,7 @@
 
     const tags = [];
     if (me) tags.push('<span class="tag tag--you">You</span>');
+    if (player.isBot) tags.push('<span class="tag tag--bot">Bot</span>');
     if (player.isHost) tags.push('<span class="tag tag--host">Host</span>');
     if (!player.alive) tags.push('<span class="tag tag--dead">Dead</span>');
     if (!player.connected) tags.push('<span class="tag">Away</span>');
@@ -352,6 +363,7 @@
     const need = Math.max(0, 5 - count);
     const plan = view.rolePlan;
     const canStart = count >= 5 && view.settings.werewolf >= 1;
+    const botCount = view.players.filter((p) => p.isBot).length;
 
     const stepper = (key, value, min, max, label) => `
       <div class="stepper" role="group" aria-label="${label}">
@@ -408,7 +420,9 @@
           <section class="card card--seats">
             <header class="card__head">
               <h2>Players <span class="count">${count}</span></h2>
-              <span class="hint">${view.players.filter((p) => p.connected).length} connected</span>
+              <span class="hint">${
+                botCount ? `${botCount} bot${botCount === 1 ? '' : 's'} · ` : ''
+              }${view.players.filter((p) => p.connected).length} connected</span>
             </header>
             <ul class="seat-list">
               ${view.players.map((p) => seatHTML(p, { me: p.isYou })).join('')}
@@ -428,8 +442,22 @@
                   ? `<button class="btn btn--primary" data-act="start" type="button" ${canStart ? '' : 'disabled'}>
                        ${canStart ? 'Deal the roles' : `Need ${need} more`}
                      </button>
+                     <button class="btn btn--secondary" data-act="add-bots" type="button" ${
+                       count >= view.settings.maxPlayers ? 'disabled' : ''
+                     }>
+                       <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+                       Add bots
+                     </button>
+                     ${
+                       botCount
+                         ? `<button class="btn btn--ghost" data-act="remove-bot" type="button">Remove a bot</button>`
+                         : ''
+                     }
+                     <button class="btn btn--ghost" data-act="fill-bots" type="button" ${
+                       count >= 5 ? 'disabled' : ''
+                     }>Solo game (fill to 5)</button>
                      <button class="btn btn--ghost" data-act="leave" type="button">Close lobby</button>
-                     <span class="hint">You are the host. The round begins when you deal.</span>`
+                     <span class="hint">You are the host. Add bots to play alone, or share the code and play with people — bots fill any empty seats.</span>`
                   : `<span class="hint" style="order:0;flex:1">Waiting for the host to deal the roles…</span>
                      <button class="btn btn--ghost" data-act="leave" type="button">Leave lobby</button>`
               }
@@ -1037,8 +1065,8 @@
     return value;
   }
 
-  async function createLobby() {
-    const name = myName();
+  async function createLobby({ solo = false } = {}) {
+    const name = myName() || (solo ? 'You' : '');
     if (!name) {
       showHomeError('Enter a name so people know who they are talking to.');
       $('#homeName')?.focus();
@@ -1049,6 +1077,10 @@
     if (res.ok && res.session) {
       saveSession({ code: res.session.code, token: res.session.token, name: res.session.name });
       history.replaceState({}, '', `/?lobby=${res.session.code}`);
+      if (solo) {
+        await call('lobby:addBots', { count: 4 });
+        toast('Four bots took their seats. Deal when you are ready.', 'success');
+      }
     }
   }
 
@@ -1114,11 +1146,26 @@
     if (action) {
       const act = action.dataset.act;
       if (act === 'create') return createLobby();
+      if (act === 'solo') return createLobby({ solo: true });
       if (act === 'start') {
         action.disabled = true;
         const res = await call('lobby:start');
         if (!res.ok) action.disabled = false;
         return;
+      }
+      if (act === 'add-bots') return call('lobby:addBots', { count: 1 });
+      if (act === 'remove-bot') return call('lobby:removeBot');
+      if (act === 'fill-bots') {
+        const missing = Math.max(0, 5 - (S.view?.players.length || 0));
+        if (!missing) return;
+        return call('lobby:addBots', { count: missing });
+      }
+      if (act === 'claim') {
+        const me = S.view?.you;
+        if (!me || !me.role) return;
+        // A wolf's "claim" is a bluff as the seer; power roles declare honestly.
+        const role = me.role === 'werewolf' ? 'seer' : me.role;
+        return call('player:claim', { role });
       }
       if (act === 'rematch') return call('lobby:rematch');
       if (act === 'skip') return call('game:skip');

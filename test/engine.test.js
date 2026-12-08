@@ -96,11 +96,13 @@ const latest = (socket) => socket.views[socket.views.length - 1];
 
     const lobbyView = await waitFor(host, (v) => v.players.length === 5);
     assert.strictEqual(lobbyView.players.length, 5);
+    // Five-player tables are dealt 1 wolf / 1 seer / 3 villagers: a doctor at
+    // this size makes the seer unkillable and tilts the game.
     assert.strictEqual(lobbyView.rolePlan.werewolf, 1);
-    assert.strictEqual(lobbyView.rolePlan.doctor, 1);
+    assert.strictEqual(lobbyView.rolePlan.doctor, 0);
     assert.strictEqual(lobbyView.rolePlan.seer, 1);
-    assert.strictEqual(lobbyView.rolePlan.villager, 2);
-    console.log('✓ 5 players in lobby, auto role plan = 1 wolf / 1 seer / 1 doctor / 2 villagers');
+    assert.strictEqual(lobbyView.rolePlan.villager, 3);
+    console.log('✓ 5 players in lobby, auto role plan = 1 wolf / 1 seer / 3 villagers');
 
     // host-only settings
     const guestTry = await emit(guests[0], 'lobby:settings', { werewolf: 2 });
@@ -141,6 +143,7 @@ const latest = (socket) => socket.views[socket.views.length - 1];
     console.log('✓ phase clock advances reveal → night');
 
     // villagers get no action
+    // At five players the table is 1 wolf, 1 seer, 3 villagers (no doctor).
     const villager = everyone.find((s) => latest(s).you.role === 'villager');
     const villagerTry = await emit(villager, 'game:nightAction', {
       targetId: latest(villager).players.find((p) => !p.isYou).id,
@@ -150,17 +153,19 @@ const latest = (socket) => socket.views[socket.views.length - 1];
 
     // wolves + seer + doctor act
     const wolf = everyone.find((s) => latest(s).you.role === 'werewolf');
-    const doctor = everyone.find((s) => latest(s).you.role === 'doctor');
     const seer = everyone.find((s) => latest(s).you.role === 'seer');
+    const doctor = everyone.find((s) => latest(s).you.role === 'doctor');
 
     const wolfView = latest(wolf);
     const victim = wolfView.players.find((p) => !p.isYou && p.alive);
     await emit(wolf, 'game:nightAction', { targetId: victim.id });
 
-    const doctorView = latest(doctor);
-    // Protect someone other than the wolves' victim so the kill is observable.
-    const patient = doctorView.players.find((p) => p.alive && p.id !== victim.id);
-    await emit(doctor, 'game:nightAction', { targetId: patient.id });
+    if (doctor) {
+      const doctorView = latest(doctor);
+      // Protect someone other than the wolves' victim so the kill is observable.
+      const patient = doctorView.players.find((p) => p.alive && p.id !== victim.id);
+      await emit(doctor, 'game:nightAction', { targetId: patient.id });
+    }
 
     const seerView = latest(seer);
     const suspect = seerView.players.find((p) => !p.isYou && p.alive);
@@ -174,7 +179,7 @@ const latest = (socket) => socket.views[socket.views.length - 1];
     // dawn resolves
     const dawn = await waitFor(host, (v) => v.phase === 'dawn', 12000);
     const dead = dawn.players.filter((p) => !p.alive);
-    assert.strictEqual(dead.length, 1, 'exactly one death (doctor did not save the victim)');
+    assert.strictEqual(dead.length, 1, 'exactly one death (the doctor did not save the victim)');
     assert.strictEqual(dead[0].id, victim.id, 'the wolves got their target');
     assert.ok(dead[0].role, 'dead role revealed');
     console.log(`✓ dawn resolved: ${dead[0].name} died as ${dead[0].role}`);
