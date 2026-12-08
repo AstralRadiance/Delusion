@@ -23,13 +23,30 @@ const controllers = new Map(); // code -> BotController
 const store = createStore();
 const INSTANCE = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
 
-const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+// Letters only: a four-letter code is easy to read down a phone line, and
+// dropping digits removes the 0/O and 1/I confusion entirely.
+const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+const CODE_LENGTH = 4;
+
 function makeCode() {
-  let code;
-  do {
-    code = Array.from({ length: 4 }, () => ALPHABET[Math.floor(Math.random() * ALPHABET.length)]).join('');
-  } while (games.has(code));
-  return code;
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const code = Array.from(
+      { length: CODE_LENGTH },
+      () => ALPHABET[Math.floor(Math.random() * ALPHABET.length)]
+    ).join('');
+    if (!games.has(code)) return code;
+  }
+  // With 23^4 ≈ 280k codes this is effectively unreachable, but never hand out
+  // a code that is already in use.
+  throw new Error('could not allocate a free lobby code');
+}
+
+/** Any code a player types is normalised the same way the server stores it. */
+function normaliseCode(raw) {
+  return String(raw || '')
+    .toUpperCase()
+    .replace(/[^A-Z]/g, '')
+    .slice(0, CODE_LENGTH);
 }
 
 function publicStats() {
@@ -52,6 +69,44 @@ app.get('/api/stats', (_req, res) => {
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, uptime: process.uptime() });
+});
+
+/**
+ * Lobby browser. Public and deliberately thin: a code, how many seats are
+ * taken, and who is hosting. Never roles, tokens or chat — a browser list is
+ * an invitation to join, not a window into a live game.
+ */
+app.get('/api/lobbies', (_req, res) => {
+  const open = [];
+  for (const game of games.values()) {
+    if (game.phase !== 'lobby') continue;
+    open.push({
+      code: game.code,
+      players: game.players.size,
+      humans: game.humanPlayers.length,
+      maxPlayers: game.settings.maxPlayers,
+      host: (game.players.get(game.hostId) || {}).name || 'Unknown',
+      createdAt: game.createdAt,
+      inProgress: false,
+    });
+  }
+  // Tables already playing can still be watched.
+  for (const game of games.values()) {
+    if (game.phase === 'lobby' || game.phase === 'over') continue;
+    open.push({
+      code: game.code,
+      players: game.players.size,
+      humans: game.humanPlayers.length,
+      maxPlayers: game.settings.maxPlayers,
+      host: (game.players.get(game.hostId) || {}).name || 'Unknown',
+      createdAt: game.createdAt,
+      inProgress: true,
+      phase: game.phase,
+      day: game.day,
+    });
+  }
+  open.sort((a, b) => Number(a.inProgress) - Number(b.inProgress) || b.humans - a.humans || a.createdAt - b.createdAt);
+  res.json({ lobbies: open.slice(0, 40), total: open.length });
 });
 
 app.get('/api/persistence', (_req, res) => {
@@ -178,7 +233,10 @@ io.on('connection', (socket) => {
   });
 
   socket.on('lobby:join', ({ code, name } = {}, ack) => {
-    const key = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    const key = normaliseCode(code);
+    if (key.length < CODE_LENGTH) {
+      return respond(ack, fail('Lobby codes are four letters.'));
+    }
     const game = games.get(key);
     if (!game) return respond(ack, fail('No lobby with that code. Check it and try again.'));
 
@@ -191,7 +249,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('lobby:resume', ({ code, token } = {}, ack) => {
-    const key = String(code || '').toUpperCase();
+    const key = normaliseCode(code);
     const game = games.get(key);
     if (!game) return respond(ack, fail('lost'));
     const player = game.findByToken(token);
@@ -333,7 +391,51 @@ io.on('connection', (socket) => {
     });
   });
 
+  /**
+   * Watch a table without taking a seat. Spectators get the public board only
+   * (see Game#spectatorView), so joining a game to watch can never leak roles.
+   */
+  socket.on('lobby:spectate', ({ code } = {}, ack) => {
+    const key = normaliseCode(code);
+    const game = games.get(key);
+    if (!game) return respond(ack, fail('No table with that code. Check it and try again.'));
+    if (game.phase === 'lobby') {
+      return respond(ack, fail('That table has not started yet — join it instead.'));
+    }
+    const previous = socket.data && socket.data.code;
+    if (previous && previous !== game.code) {
+      const old = games.get(previous);
+      if (old) socket.leave(roomOf(old));
+    }
+    socket.data = { code: game.code, spectating: true };
+    socket.join(roomOf(game));
+    socket.emit('state', game.spectatorView());
+    respond(ack, { ok: true, spectating: true, code: game.code });
+  });
+
+  socket.on('lobby:stopSpectating', (_payload, ack) => {
+    if (socket.data && socket.data.spectating && socket.data.code) {
+      const game = games.get(socket.data.code);
+      if (game) socket.leave(roomOf(game));
+      socket.data = {};
+    }
+    respond(ack, { ok: true });
+  });
+
+  /** The hunter aims while alive; the shot fires when they die. */
+  socket.on('game:hunterAim', ({ targetId } = {}, ack) => {
+    withGame(socket, (game, player) => {
+      if (!game || !player) return respond(ack, fail('You are not in a lobby.'));
+      const result = game.hunterAim(player.id, targetId);
+      if (result.error) return respond(ack, fail(result.error));
+      broadcast(game);
+      respond(ack, { ok: true, targetId: result.targetId });
+    });
+  });
+
   socket.on('disconnect', () => {
+    // A spectator has no seat to detach.
+    if (socket.data && socket.data.spectating) return;
     withGame(socket, (game) => {
       if (!game) return;
       game.detach(socket.id);

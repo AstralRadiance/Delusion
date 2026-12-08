@@ -4,7 +4,34 @@ A real-time social deduction game. Villagers and werewolves sit at the same tabl
 the wolves hunt by night, and by day the village argues, accuses, and votes.
 
 Five to sixteen players, one shared four-letter code, no accounts and no downloads.
-Play with friends online, or fill the table with reasoning bots and play alone.
+Play with friends online, fill the table with reasoning bots, or watch a game
+somebody else is already playing.
+
+- **[Play online](#run-it)** — a Node server, real sockets, one lobby per code.
+- **[Play alone](#play-alone)** — the engine runs in the page against bots.
+- **[Watch](#spectating)** — anyone with the code can observe without taking a seat.
+
+---
+
+## Contents
+
+- [Run it](#run-it)
+- [Playing with people](#playing-with-people)
+- [The lobby browser](#the-lobby-browser)
+- [Spectating](#spectating)
+- [Reconnecting](#reconnecting)
+- [Roles](#roles)
+- [Voting records](#voting-records)
+- [The post-game recap](#the-post-game-recap)
+- [Static build (GitHub Pages)](#static-build-github-pages)
+- [Keeping games alive (Supabase)](#keeping-games-alive-supabase)
+- [How the bots think](#how-the-bots-think)
+- [How a round plays out](#how-a-round-plays-out)
+- [Layout](#layout)
+- [Tests](#tests)
+- [Not built yet](#not-built-yet)
+
+---
 
 ## Run it
 
@@ -12,42 +39,150 @@ Play with friends online, or fill the table with reasoning bots and play alone.
 npm install
 npm start            # http://localhost:3000
 npm run dev          # same, restarting on file changes
-npm test             # all five suites (bots, engine, UI, persistence, static build)
+npm test             # every suite: roles, bots, engine, lobby, ui, persistence, static
 ```
 
-### Play alone
+Needs Node 18+. With no configuration at all the server keeps games in memory:
+fine for a LAN night, and every table is lost on restart. See
+[Keeping games alive](#keeping-games-alive-supabase) to fix that.
 
-Every lobby can be filled with bots. A bot is not a timer waiting to fire: it
-reads the same view a human player gets and reasons from it.
+## Playing with people
 
-- **From the home page:** *Play solo against bots* seats you with four bots and
-  drops you straight into the lobby.
-- **In any lobby:** the host can *Add bots*, *Remove a bot*, or *Solo game
-  (fill to 5)*. Humans can join and take seats like any other game, and bots
-  fill whatever is left.
+Creating a table gives you a **four-letter code**, and that code is the whole
+invite system.
 
-Bots are marked `Bot` at the table. They use the same rules as everybody else,
-so a solo game is a real game of Delusion.
+- **Letters only.** The alphabet skips `I` and `O`, so the code cannot be
+  misread as `1` or `0` when it is read down a phone line. Everything the player
+  types is normalised the same way the server stores it: lower case, stray
+  spaces, and hyphens all land on the same table.
+- **Join by typing it** on the home page, or open the invite link
+  (`/join/ABCD`, which pre-fills the code and waits for a name).
+- **Every seat is a browser.** Phone, laptop, tablet — no install.
+- **The host deals.** Once five players are seated the host can start; bots can
+  fill any empty seats, so four friends plus a bot is a real game.
 
-## Play on the web (GitHub Pages)
+A wrong code says so plainly ("No lobby with that code"), and a code shorter
+than four letters is caught before it reaches the server.
+
+## The lobby browser
+
+The home page lists every table that is open right now: the host's name, how
+many humans are seated, and how full the table is. One tap joins it.
+
+The list is served from `GET /api/lobbies` and deliberately exposes nothing
+else — a code, a seat count, a phase. No roles, no chat, no tokens. A browser
+list is an invitation, not a window.
+
+```json
+{ "code": "QKRT", "players": 4, "humans": 2, "maxPlayers": 16,
+  "host": "Morgan", "inProgress": false }
+```
+
+On the static build there is no server, so the panel hides itself.
+
+## Spectating
+
+Tables that have already dealt can be watched. Spectators are a separate kind
+of connection: they get the public board and nothing more.
+
+- no living player's role, not even the wolves' pack list
+- no night choices, no seer notes, no private log
+- no chat, no votes, no night actions
+
+That is deliberate. A watcher is usually on a call with the people playing, so
+anything a spectator could see would leak. The dead are different: they were
+seated, they already earned the truth, and they see the board in full.
+
+Open `/watch/ABCD`, or press **Watch** in the lobby browser.
+
+## Reconnecting
+
+Losing the socket does not lose your seat.
+
+The server keeps the seat warm and the client says what is happening: a banner
+appears ("Reconnecting… · Holding your seat.") instead of the game appearing to
+freeze. On reconnection the stored session token in `localStorage` is replayed
+against `lobby:resume`, and the board comes back with roles, votes and the
+phase clock intact. A seat opened in a second tab takes over cleanly and the
+older tab is told so.
+
+## Roles
+
+| Role | Team | Night action |
+| --- | --- | --- |
+| **Villager** | Village | None — reason, talk and vote |
+| **Seer** | Village | Investigates one player and learns if they are a werewolf |
+| **Doctor** | Village | Protects one player from the wolves |
+| **Hunter** | Village | No night action — takes one player with them when they die |
+| **Witch** | Village | One saving draught and one poison, for the whole game |
+| **Werewolf** | Wolves | The pack secretly picks one player to kill |
+| **Jester** | Themselves | Wins the moment the village votes them out |
+
+**How the deal scales.** Counts come from the player count and the host can
+override them in the lobby: 1 wolf at five players, 2 from six to eight, 3 at
+nine and ten, 4 above that. The Hunter appears at seven, the Jester at eight,
+the Witch at nine. Five-player tables get a seer but no doctor, and no doctor
+may protect the same player on consecutive nights — both rules exist because an
+unkillable seer turns a small table into a formality.
+
+**The new roles, precisely.**
+
+- **Witch** — her save is chosen blind, at the same time as the pack picks, and
+  only matters if the two agree. Her poison never misses and is not stopped by
+  the doctor. Both potions are spent at dawn and never come back, and she may
+  change her mind freely while the night is open.
+- **Hunter** — aims at somebody while alive. The shot fires the moment they die,
+  whether the pack killed them or the village banished them, and it fires once.
+  A Hunter who never aimed simply dies.
+- **Jester** — an independent faction. Being banished ends the game immediately
+  in their favour. If the village or the wolves win first, the Jester loses.
+
+## Voting records
+
+Every ballot is kept, and the record is public to everyone at the table.
+
+- **Who voted for whom, every day** — the single richest signal in the game.
+  "Always voted with the wolves" is invisible round by round and obvious on one
+  screen.
+- **Skips are recorded as skips**, not as absences.
+- **The verdict screen** already groups ballots by target ("Ada ← Morgan, Bo").
+
+Bots weigh this record too; a player who keeps voting for confirmed innocents
+reads badly to them.
+
+## The post-game recap
+
+When the game ends, the result screen tells the story back to you:
+
+- **Deaths in order** — who, what role, which day, and whether they were killed
+  at night or banished.
+- **The votes that mattered** — every banishment, marked correct, wrong, or
+  "played" (the Jester).
+- **Who voted for whom**, across the whole game.
+- **Table MVP** — the winning-side player who read the table best: survivors
+  score, and voting out real wolves scores more.
+
+It is built from the engine's own record, so it can never disagree with what
+happened.
+
+## Static build (GitHub Pages)
 
 `npm run build:static` produces `dist/`, a fully static site: the engine runs
-inside the page, so there is no server to deploy and no account to create.
+inside the page against bots, so there is no server to deploy and no account to
+create.
 
 ```bash
 npm run build:static
-npx serve dist        # or any static file server
+npx serve dist
 ```
 
 The deploy workflow in `.github/workflows/pages.yml` runs the tests, builds
-`dist/` and publishes it to GitHub Pages on every push to `main`.
+`dist/` and publishes it on every push to `main`.
 
-Open the site, enter a name, create a lobby, and share the code (or the "copy invite
-link" button) with everyone else. The host deals the roles once at least five
-players are seated.
-
-`PORT` picks the port. `DELUSION_SPEED=60` compresses every phase timer, which is
-handy for demos and is what the test suite uses.
+A static host has no shared tables, so anything that needs a server is hidden or
+explained rather than faked: the lobby reads **Table · Solo** with no invite
+code, joining by code says plainly that there is nothing to join, and the lobby
+browser does not appear.
 
 ## Keeping games alive (Supabase)
 
@@ -63,14 +198,14 @@ PORT=3000 npm start
 ```
 
 On boot the server adopts every unexpired game from the database; players come
-back with the session already in their browser (`lobby:resume`), and the phase
-clock picks up where it left off. `GET /api/persistence` reports whether
-persistence is on and how it is doing; `REQUIRE_PERSISTENCE=1` makes the server
-refuse to start without credentials, which is what you want in production.
+back with the session already in their browser, and the phase clock picks up
+where it left off. `GET /api/persistence` reports whether persistence is on and
+how it is doing. `REQUIRE_PERSISTENCE=1` makes the server refuse to start
+without credentials, which is what you want in production.
 
 ```
-server/store.js     snapshot write-through: coalesced saves, hydrate on boot
-delusion_games      one row per table: phase, seat count, jsonb snapshot
+server/store.js        snapshot write-through: coalesced saves, hydrate on boot
+delusion_games         one row per table: phase, seat count, jsonb snapshot
 delusion_open_lobbies  public view for lobby discovery (no roles, no tokens)
 delusion_server_state  heartbeat: which instance is alive and how many tables
 ```
@@ -87,23 +222,6 @@ Two things matter about the design:
 
 With no credentials the store is a no-op: no network calls, no startup delay,
 and `npm test` needs nothing configured.
-
-## Roles (v0.1)
-
-| Role | Team | Night action |
-| --- | --- | --- |
-| **Villager** | Village | None — reason, talk and vote |
-| **Seer** | Village | Investigates one player and learns if they are a werewolf |
-| **Doctor** | Village | Protects one player from the wolves |
-| **Werewolf** | Wolves | The pack secretly picks one player to kill |
-
-Role counts are auto-balanced from the player count: 1 wolf at five players, 2
-from six to eight, 3 at nine and ten, 4 above that. Five-player tables get a seer
-but no doctor, and no doctor may protect the same player on consecutive nights —
-both rules exist because an unkillable seer turns a small table into a formality.
-The host can override wolves, seers and doctors in the lobby; everyone else fills
-in as a plain villager. Werewolves see each other; nobody else learns a role
-until that player dies.
 
 ## How the bots think
 
@@ -127,6 +245,12 @@ player's view into a read of the table, then acts on it.
 - **Seer** shares a sighting on day one — holding information is how villages
   lose — then keeps clearing people to shrink the suspect pool.
 - **Doctor** shadows the seer from night one, guessing by who has stayed quiet.
+- **Witch** hoards her potions and spends one only when it buys something:
+  poison for the seat the table already fears, a save once there is somebody
+  worth protecting.
+- **Hunter** keeps their aim on the player they distrust most, ready for the
+  moment they die.
+- **Jester** has no night power; their whole game is the next vote.
 - **Wolves** kill the seer the moment they claim, never vote a packmate, never
   accuse each other, and pile onto a wagon a villager started rather than
   building one of their own.
@@ -146,78 +270,81 @@ than a fixed share of the night (nothing new is learned after dark), and
 ballots are cast at staggered moments so the tally can form instead of everyone
 voting at once.
 
-`npm run test:bots` simulates hundreds of all-bot games on a virtual clock and
-checks that every game finishes, that both factions win regularly, and that
-individual decisions (follow the seer, protect the seer, never vote a
-packmate) are rational. Each simulation seeds its own random stream, so a run
-is reproducible and the balance assertions cannot flicker.
-
-Current balance across 5–14 players is roughly **40% village / 60% wolves**,
-with day-one banishments landing on a wolf more than half the time against a
-roughly 13% chance baseline. The deal scales with the table to keep that honest: one
-wolf at five players, two from six to eight, three at nine and ten, four above
-that. The doctor also cannot protect the same person two nights in a row —
-without that rule a claimed seer is unkillable and small tables are unwinnable.
-
 ## How a round plays out
 
-1. **The deal** — every player gets a private role card.
-2. **Night** (up to 40s) — wolves choose a victim, the doctor chooses a patient, the
-   seer investigates. Chat is muted so nothing leaks, and dawn breaks a moment
-   after the last action rather than waiting out the clock.
-3. **Dawn** (14s) — deaths are announced and the dead player's role is revealed. The
-   doctor's save is announced without naming the patient.
+1. **The deal** (14s) — every player gets a private role card.
+2. **Night** (up to 40s) — wolves choose a victim, the doctor chooses a patient,
+   the seer investigates, the witch decides on her potions. Chat is muted so
+   nothing leaks, and dawn breaks a moment after the last action rather than
+   waiting out the clock.
+3. **Dawn** (14s) — deaths are announced and the dead player's role is revealed.
+   The doctor's save is announced without naming the patient.
 4. **Discussion** (90s, or 25s at a solo table) — open chat. "Keep talking" buys
    another 20 seconds once; the host can skip ahead.
-5. **The vote** (30s) — one vote each (or skip). Most votes is banished; a tie spares
-   everyone. The banished player's role is revealed.
-6. Repeat until **the village wins** (all wolves dead) or **the wolves win** (wolves
-   equal or outnumber the village). The host can start a rematch from the result screen.
+5. **The vote** (30s) — one vote each (or skip). Most votes is banished; a tie
+   spares everyone. The banished player's role is revealed.
+6. Repeat until **the village wins** (all wolves dead), **the wolves win** (they
+   equal or outnumber the village), or **the Jester wins** (they are banished).
+   The host can start a rematch from the result screen.
 
-The night ends early once every night-role has acted, and the vote ends early once
-every living player has voted.
+The night ends early once every night role has acted, and the vote ends early
+once every living player has voted.
 
 ## Layout
 
 ```
 server/game.js      authoritative state: roles, phases, votes, claims, per-player views
 server/bots.js      bot reasoning: evidence model, dialogue, decisions, controller
-server/index.js     Express + Socket.IO host: lobbies, clock, presence, cleanup
+server/index.js     Express + Socket.IO host: lobbies, browser, clock, presence, cleanup
 server/store.js     durable snapshots to Supabase, hydrate on boot (optional)
 public/             index.html, styles.css, app.js — the client (no build step)
 client/runtime.js   local transport: runs the engine in the page for the static build
 client/entry.js     picks the backend for the hosted build
 scripts/build-static.js
                     bundles the engine into dist/ for GitHub Pages
-test/               bots · engine (real sockets) · ui (jsdom) · persistence · static
+test/               roles · bots · engine · lobby · ui · persistence · static
 ```
 
-The server never sends anyone a role they have not earned: `viewFor(playerId)` filters
-the state per socket, so werewolf identities, night targets and seer notes cannot be
-read from the network traffic by a curious villager.
+The server never sends anyone a role they have not earned: `viewFor(playerId)`
+filters the state per socket, so werewolf identities, night targets and seer
+notes cannot be read from the network traffic by a curious villager. Spectators
+go through `spectatorView()`, which filters harder.
 
-## Public claims
+## Tests
 
-Besides free chat, two structured moves are recorded as evidence everyone can
-see (and every bot weighs):
+```bash
+npm test               # everything (~90s)
+npm run test:roles     # the role rules, voting records and the recap
+npm run test:bots      # bot reasoning + hundreds of simulated games
+npm run test:engine    # real sockets against a real server
+npm run test:lobby     # five humans, one code, the browser, spectating, reconnecting
+npm run test:ui        # the real client in jsdom, every screen
+npm run test:store     # persistence against a fake PostgREST
+npm run test:static    # the built dist/ in jsdom
+```
 
-- **Declare a role** — "I am the Seer." A cheap claim that has to be backed up.
-- **Accuse** — "I think Ada is a werewolf." Driven by tapping a seat or by a bot.
+The bot suite simulates all-bot games on a virtual clock and seeds its own
+random stream, so a run is reproducible and the balance assertions cannot
+flicker. Over 120 simulated games the table lands around **44% village, 45%
+werewolf, 11% jester**, with day-one banishments hitting a wolf far more often
+than chance.
 
-A claimed seer can also **clear** a player. Contested claims, contradicted
-claims, and accusations that keep missing are all things the table notices.
+## Not built yet
 
-## Where to go next
+Ideas that fit the engine, roughly in order of value:
 
-The engine was built to grow. Some obvious next steps:
-
-- **More roles** — Hunter (revenge kill), Witch (save/poison), Cupid, Minion, Jester.
-  `ROLES`, the dealer and the night resolver are all table-driven.
-- **Smarter bots** — they reason from the public record only; a memory of who
-  accused whom across games, or differing skill levels, is the natural next step.
-- **Voting styles** — secret ballots (currently public), majority-required votes, or
-  a second runoff on a tie.
-- **Accounts and persistence** — history, stats, friend lists; the session token in
-  `localStorage` is already the seed of that.
+- **Accounts and match history** — Supabase Auth is already wired into the same
+  project; the session token in `localStorage` is the seed of it. Deliberately
+  not built yet: the game is better when there is no sign-up wall.
+- **Installable PWA** — solo mode already runs entirely in the browser, so
+  caching `dist/` gives a real offline game and a home-screen icon.
+- **Dead chat** — a ghost channel, which is half the fun in person.
 - **Voice** — WebRTC rooms would remove the need for a separate call.
-- **Dead chat** — a separate channel for ghosts, which is half the fun in person.
+- **Speaking order** — a timed rotation, so the fastest typist stops dominating
+  the discussion.
+- **More roles** — Cupid, Minion, Alpha Wolf, Trapper. `ROLES`, the dealer and
+  the night resolver are all table-driven, so each is small.
+- **Smarter bots** — they reason from the public record only; memory across
+  games, or differing skill levels, is the natural next step.
+- **Voting styles** — secret ballots (currently public), majority-required
+  votes, or a runoff on a tie.

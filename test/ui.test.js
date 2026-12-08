@@ -41,6 +41,13 @@ async function openPage(name) {
   window.alert = () => {};
   window.confirm = () => true;
   window.HTMLElement.prototype.scrollIntoView = () => {};
+  // jsdom has no window.fetch; the lobby browser needs one that honours the
+  // page's origin, so map relative URLs back onto the test server.
+  window.fetch = (url, opts) =>
+    fetch(String(url).startsWith('http') ? String(url) : ORIGIN + url, opts);
+  // jsdom keeps one localStorage per origin, so every page opened in this
+  // process would otherwise inherit the previous player's name and seat.
+  window.localStorage.clear();
 
   const ioScript = await (await fetch(ORIGIN + '/socket.io/socket.io.js')).text();
   window.eval(ioScript);
@@ -111,7 +118,8 @@ function type(page, sel, value) {
     const host = await openPage('host');
     await until(() => q(host, '#createBtn') || q(host, '[data-act="create"]'), 'home renders');
     assert.match(text(host), /The village is quiet/);
-    assert.strictEqual(qa(host, '.role-strip li').length, 4);
+    // The home page advertises the full cast: six roles on the strip.
+    assert.strictEqual(qa(host, '.role-strip li').length, 6);
     assert.match(text(host), /Create a lobby/);
     console.log('✓ home page renders hero, cast strip and join form');
 
@@ -119,6 +127,10 @@ function type(page, sel, value) {
     click(host, '[data-act="create"]');
     await sleep(120);
     assert.match(text(host), /Enter a name/);
+    // The message must survive a background repaint: the lobby browser refreshes
+    // every 20s and used to wipe this error off the screen.
+    await sleep(400);
+    assert.match(text(host), /Enter a name/, 'the error survives a repaint');
     console.log('✓ empty name is caught before hitting the server');
 
     type(host, '#homeName', 'Morgan');
@@ -300,6 +312,27 @@ function type(page, sel, value) {
     assert.strictEqual(qa(host, '.team-col li').length, 5, 'every player listed with their role');
     console.log('✓ game over overlay reveals every role');
 
+    /* ---------------- post-game recap ---------------- */
+    const recap = q(host, '.recap');
+    assert.ok(recap, 'the recap renders with the result');
+    assert.match(recap.textContent, /The story of the game/);
+    assert.ok(qa(host, '.recap__death').length >= 1, 'the recap lists at least one death');
+    assert.ok(q(host, '.recap__mvp'), 'the recap names an MVP');
+    // Every seat that cast a ballot gets a voting-pattern line.
+    const patterns = qa(host, '.recap__pattern');
+    assert.ok(
+      patterns.length >= 1,
+      `the recap shows what each seat voted for (found ${patterns.length})`
+    );
+    assert.ok(
+      patterns.some((el) => /D\d+ → /.test(el.textContent)),
+      'at least one recorded ballot names its target'
+    );
+    // Only the losing/winning sides' real roles may appear — and they may,
+    // because the game is over. Nothing here should read "null" or "undefined".
+    assert.ok(!/undefined|null/.test(recap.textContent), 'the recap has no missing values');
+    console.log('✓ post-game recap tells the story with votes and deaths');
+
     const rematch = q(host, '[data-act="rematch"]');
     assert.ok(rematch, 'host sees rematch');
     click(host, rematch);
@@ -307,11 +340,37 @@ function type(page, sel, value) {
     await until(() => /Make your introductions/.test(text(guests[0])), 'guests back to lobby');
     console.log('✓ rematch returns everyone to the lobby');
 
+
+
     /* ---------------- mobile width sanity (CSS presence) ---------------- */
     const css = await (await fetch(ORIGIN + '/styles.css')).text();
     assert.ok(css.includes('@media (max-width: 560px)'));
     assert.ok(css.includes('prefers-reduced-motion'));
     console.log('✓ responsive + reduced-motion styles present');
+
+    /* ---------------- the lobby browser ---------------- */
+    // Back on the home screen, the open tables list should show *both* the
+    // lobby we are sitting in and anything else waiting for players.
+    const browser = await openPage('browser');
+    await sleep(600);
+    const rows = qa(browser, '.browser__row');
+    assert.ok(q(host, '.browser') || q(browser, '.browser'), 'the browser panel renders');
+    assert.ok(qa(browser, '.browser__code').length >= 1, 'at least one open table is listed');
+    const shown = qa(browser, '.browser__code').map((el) => el.textContent.trim());
+    assert.ok(
+      shown.every((code) => /^[A-Z]{4}$/.test(code)),
+      `every listed code is four letters (${shown.join(', ')})`
+    );
+    assert.ok(
+      qa(browser, '[data-act="browse-join"]').length >= 1,
+      'an open table offers a join button'
+    );
+    // The list must never expose anything secret.
+    const browserText = qa(browser, '.browser__row').map((el) => el.textContent).join(' ');
+    assert.ok(!/werewolf|seer|doctor|jester|witch|hunter/i.test(browserText), 'the browser leaks no roles');
+    browser.window.close && browser.window.close();
+    console.log('✓ the lobby browser lists open tables with four-letter codes');
+    void rows;
 
     console.log('\nUI checks passed.');
   } catch (error) {
