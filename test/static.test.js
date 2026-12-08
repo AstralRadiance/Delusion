@@ -115,6 +115,41 @@ function type(page, sel, value) {
     await until(() => /local/.test(text(page)) || page.doc.querySelector('#liveStatsText'), 'stats wired');
     console.log('✓ page boots with the engine running locally (no server)');
 
+    /* ---- the lobby card makes sense without a server ---- */
+    // A solo table used to show a bogus "Lobby code LOCAL", a copy-invite link
+    // that led nowhere, and the host's own seat badged "Away" (4 of 5
+    // connected). None of that is true of a table you are sitting at.
+    {
+      const solo = await openPage('solo-lobby');
+      await until(() => solo.doc.querySelector('.quickplay'), 'home for lobby check');
+      type(solo, '#homeName', 'Solo Check');
+      click(solo, '.quickplay');
+      await until(() => solo.doc.querySelectorAll('.seat').length >= 5, 'solo lobby seated');
+      assert.ok(!solo.doc.querySelector('#lobbyCode'), 'no lobby code on a solo table');
+      assert.ok(!solo.doc.querySelector('[data-act="copy-link"]'), 'no invite link on a solo table');
+      assert.ok(!/Away/.test(text(solo)), 'the human is not marked away at their own table');
+      assert.match(text(solo), /5 connected/, 'every seat counts as connected');
+      console.log('✓ solo lobby shows no fake code, no invite link, nobody Away');
+    }
+
+    /* ---- joining by code says something ---- */
+    // On a static host there is nothing to join. The click used to do nothing
+    // at all: no error, no toast, no state change.
+    {
+      const joiner = await openPage('joiner');
+      await until(() => joiner.doc.querySelector('#joinCode'), 'join form');
+      type(joiner, '#homeName', 'Joiner');
+      type(joiner, '#joinCode', 'ABCD');
+      const form = joiner.doc.querySelector('#joinForm');
+      form.dispatchEvent(new joiner.window.Event('submit', { bubbles: true, cancelable: true }));
+      await sleep(400);
+      const notices = [
+        ...joiner.doc.querySelectorAll('.toast'),
+      ].map((el) => el.textContent).join(' ');
+      assert.match(notices, /solo/i, `the player is told what happened ("${notices.trim()}")`);
+      console.log('✓ joining by code explains that solo play has no other tables');
+    }
+
     /* ---- the countdown actually counts ---- */
     // The timer used to freeze: it read the "now" value baked into the last
     // view, so it never advanced between updates.

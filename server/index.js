@@ -6,6 +6,7 @@ const express = require('express');
 const { Server } = require('socket.io');
 const { Game, MAX_PLAYERS } = require('./game');
 const { BotController, BOT_NAMES } = require('./bots');
+const { createStore, hydrateGame } = require('./store');
 
 const app = express();
 const server = http.createServer(app);
@@ -17,13 +18,35 @@ const PORT = process.env.PORT || 3000;
 const games = new Map();
 const controllers = new Map(); // code -> BotController
 
-const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+// Durable snapshots so a restart does not erase every waiting table. With no
+// Supabase credentials this is a no-op and the server behaves as it always did.
+const store = createStore();
+const INSTANCE = `${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+
+// Letters only: a four-letter code is easy to read down a phone line, and
+// dropping digits removes the 0/O and 1/I confusion entirely.
+const ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+const CODE_LENGTH = 4;
+
 function makeCode() {
-  let code;
-  do {
-    code = Array.from({ length: 4 }, () => ALPHABET[Math.floor(Math.random() * ALPHABET.length)]).join('');
-  } while (games.has(code));
-  return code;
+  for (let attempt = 0; attempt < 50; attempt += 1) {
+    const code = Array.from(
+      { length: CODE_LENGTH },
+      () => ALPHABET[Math.floor(Math.random() * ALPHABET.length)]
+    ).join('');
+    if (!games.has(code)) return code;
+  }
+  // With 23^4 ≈ 280k codes this is effectively unreachable, but never hand out
+  // a code that is already in use.
+  throw new Error('could not allocate a free lobby code');
+}
+
+/** Any code a player types is normalised the same way the server stores it. */
+function normaliseCode(raw) {
+  return String(raw || '')
+    .toUpperCase()
+    .replace(/[^A-Z]/g, '')
+    .slice(0, CODE_LENGTH);
 }
 
 function publicStats() {
@@ -46,6 +69,48 @@ app.get('/api/stats', (_req, res) => {
 
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, uptime: process.uptime() });
+});
+
+/**
+ * Lobby browser. Public and deliberately thin: a code, how many seats are
+ * taken, and who is hosting. Never roles, tokens or chat — a browser list is
+ * an invitation to join, not a window into a live game.
+ */
+app.get('/api/lobbies', (_req, res) => {
+  const open = [];
+  for (const game of games.values()) {
+    if (game.phase !== 'lobby') continue;
+    open.push({
+      code: game.code,
+      players: game.players.size,
+      humans: game.humanPlayers.length,
+      maxPlayers: game.settings.maxPlayers,
+      host: (game.players.get(game.hostId) || {}).name || 'Unknown',
+      createdAt: game.createdAt,
+      inProgress: false,
+    });
+  }
+  // Tables already playing can still be watched.
+  for (const game of games.values()) {
+    if (game.phase === 'lobby' || game.phase === 'over') continue;
+    open.push({
+      code: game.code,
+      players: game.players.size,
+      humans: game.humanPlayers.length,
+      maxPlayers: game.settings.maxPlayers,
+      host: (game.players.get(game.hostId) || {}).name || 'Unknown',
+      createdAt: game.createdAt,
+      inProgress: true,
+      phase: game.phase,
+      day: game.day,
+    });
+  }
+  open.sort((a, b) => Number(a.inProgress) - Number(b.inProgress) || b.humans - a.humans || a.createdAt - b.createdAt);
+  res.json({ lobbies: open.slice(0, 40), total: open.length });
+});
+
+app.get('/api/persistence', (_req, res) => {
+  res.json({ enabled: store.enabled, ...store.stats() });
 });
 
 app.use((req, res, next) => {
@@ -117,6 +182,15 @@ function broadcast(game) {
     connected: game.connectedPlayers.length,
     phase: game.phase,
   });
+  persist(game);
+}
+
+/**
+ * Record that a game changed. The store coalesces these, so it is safe to call
+ * from every handler and from the clock loop.
+ */
+function persist(game) {
+  if (store.enabled && game) store.track(game);
 }
 
 function sessionFor(socket, game, player) {
@@ -159,7 +233,10 @@ io.on('connection', (socket) => {
   });
 
   socket.on('lobby:join', ({ code, name } = {}, ack) => {
-    const key = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    const key = normaliseCode(code);
+    if (key.length < CODE_LENGTH) {
+      return respond(ack, fail('Lobby codes are four letters.'));
+    }
     const game = games.get(key);
     if (!game) return respond(ack, fail('No lobby with that code. Check it and try again.'));
 
@@ -172,7 +249,7 @@ io.on('connection', (socket) => {
   });
 
   socket.on('lobby:resume', ({ code, token } = {}, ack) => {
-    const key = String(code || '').toUpperCase();
+    const key = normaliseCode(code);
     const game = games.get(key);
     if (!game) return respond(ack, fail('lost'));
     const player = game.findByToken(token);
@@ -314,7 +391,51 @@ io.on('connection', (socket) => {
     });
   });
 
+  /**
+   * Watch a table without taking a seat. Spectators get the public board only
+   * (see Game#spectatorView), so joining a game to watch can never leak roles.
+   */
+  socket.on('lobby:spectate', ({ code } = {}, ack) => {
+    const key = normaliseCode(code);
+    const game = games.get(key);
+    if (!game) return respond(ack, fail('No table with that code. Check it and try again.'));
+    if (game.phase === 'lobby') {
+      return respond(ack, fail('That table has not started yet — join it instead.'));
+    }
+    const previous = socket.data && socket.data.code;
+    if (previous && previous !== game.code) {
+      const old = games.get(previous);
+      if (old) socket.leave(roomOf(old));
+    }
+    socket.data = { code: game.code, spectating: true };
+    socket.join(roomOf(game));
+    socket.emit('state', game.spectatorView());
+    respond(ack, { ok: true, spectating: true, code: game.code });
+  });
+
+  socket.on('lobby:stopSpectating', (_payload, ack) => {
+    if (socket.data && socket.data.spectating && socket.data.code) {
+      const game = games.get(socket.data.code);
+      if (game) socket.leave(roomOf(game));
+      socket.data = {};
+    }
+    respond(ack, { ok: true });
+  });
+
+  /** The hunter aims while alive; the shot fires when they die. */
+  socket.on('game:hunterAim', ({ targetId } = {}, ack) => {
+    withGame(socket, (game, player) => {
+      if (!game || !player) return respond(ack, fail('You are not in a lobby.'));
+      const result = game.hunterAim(player.id, targetId);
+      if (result.error) return respond(ack, fail(result.error));
+      broadcast(game);
+      respond(ack, { ok: true, targetId: result.targetId });
+    });
+  });
+
   socket.on('disconnect', () => {
+    // A spectator has no seat to detach.
+    if (socket.data && socket.data.spectating) return;
     withGame(socket, (game) => {
       if (!game) return;
       game.detach(socket.id);
@@ -329,19 +450,50 @@ io.on('connection', (socket) => {
 const humanConnections = (game) =>
   [...game.players.values()].filter((p) => !p.bot && p.connected).length;
 
+const RESTORE_GRACE_MS = 1000 * 60 * 10;
+
+function drop(code) {
+  games.delete(code);
+  controllers.delete(code);
+  store.forget(code);
+}
+
+/** Adopt tables that were live when the process last stopped. */
+async function restore() {
+  if (!store.enabled) return { restored: 0 };
+  const rows = await store.loadAll();
+  let restored = 0;
+  for (const row of rows) {
+    if (!row || !row.snapshot || games.has(row.code)) continue;
+    try {
+      const game = hydrateGame(row.snapshot, { Game });
+      // A finished game with nobody connected is not worth adopting.
+      if (game.phase === 'over') continue;
+      const age = Date.now() - new Date(row.updated_at || 0).getTime();
+      if (game.phase === 'lobby' && age > 1000 * 60 * 60 * 6) continue;
+      // Everyone is disconnected at hydration time. Without a grace window the
+      // empty-lobby reaper would delete the whole table on its next pass.
+      game.restoredAt = Date.now();
+      games.set(game.code, game);
+      if (game.bots.length) controllerFor(game);
+      restored += 1;
+    } catch (err) {
+      console.log(`[store] could not restore ${row.code}: ${err.message}`);
+    }
+  }
+  if (restored) console.log(`[store] restored ${restored} game(s) from Supabase`);
+  return { restored };
+}
+
 function maybeReap(game) {
   if (humanConnections(game) > 0) return;
   // Emptied lobbies go away immediately; abandoned games linger briefly for reconnects.
   if (game.phase === 'lobby') {
-    games.delete(game.code);
-    controllers.delete(game.code);
+    drop(game.code);
     return;
   }
   setTimeout(() => {
-    if (humanConnections(game) === 0) {
-      games.delete(game.code);
-      controllers.delete(game.code);
-    }
+    if (humanConnections(game) === 0) drop(game.code);
   }, 1000 * 60 * 5).unref?.();
 }
 
@@ -377,18 +529,40 @@ setInterval(() => {
 
 setInterval(() => {
   for (const game of games.values()) {
-    if (humanConnections(game) === 0 && game.phase === 'lobby') {
-      games.delete(game.code);
-      controllers.delete(game.code);
+    // A lobby restored from a snapshot has nobody connected yet; give players
+    // the same reconnect window a refresh would get.
+    const warmingUp = game.restoredAt && Date.now() - game.restoredAt < RESTORE_GRACE_MS;
+    if (!warmingUp && humanConnections(game) === 0 && game.phase === 'lobby') {
+      drop(game.code);
       continue;
     }
     if (game.sweep()) broadcast(game);
   }
 }, 15_000).unref?.();
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`Delusion is listening on http://0.0.0.0:${PORT}`);
-  console.log(`Max players per lobby: ${MAX_PLAYERS}`);
-});
+async function boot() {
+  const { restored } = await restore();
 
-module.exports = { app, server, games };
+  // Tell the database this instance is alive, and how many tables it holds.
+  const beat = () => {
+    if (!store.enabled) return;
+    store.heartbeat({ instance: INSTANCE, games: games.size }).catch(() => {});
+    store.flush().catch(() => {});
+  };
+  setInterval(beat, 20_000).unref?.();
+  beat();
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Delusion is listening on http://0.0.0.0:${PORT}`);
+    console.log(`Max players per lobby: ${MAX_PLAYERS}`);
+    console.log(
+      store.enabled
+        ? `Persistence: Supabase (${restored} game(s) restored)`
+        : 'Persistence: memory only (set SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY to keep games across restarts)'
+    );
+  });
+}
+
+boot();
+
+module.exports = { app, server, games, store, restore, boot };

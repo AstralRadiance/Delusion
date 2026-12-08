@@ -139,7 +139,6 @@ function buildApp() {
   );
 
   // The static build has no lobby to invite anyone to.
-  app = app.replace('    localMode: false,', '    localMode: true,');
 
   // Local mode never fires a socket 'connect' event, so adopt the local seat
   // explicitly: the page always resumes the engine's single human player.

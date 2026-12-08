@@ -1267,6 +1267,12 @@ body[data-phase="night"] .moon {
   border-color: rgba(255, 125, 146, 0.28);
 }
 
+.chip--jester {
+  color: #ffeeb0;
+  border-color: rgba(240, 201, 139, 0.4);
+  background: rgba(240, 201, 139, 0.1);
+}
+
 .chip--village {
   color: #bdeddf;
   background: rgba(131, 216, 189, 0.1);
@@ -1309,6 +1315,24 @@ body[data-phase="night"] .moon {
   border-color: rgba(131, 216, 189, 0.34);
 }
 
+.emblem[data-role="hunter"] {
+  color: #ffd0a1;
+  background: rgba(255, 184, 77, 0.12);
+  border-color: rgba(255, 184, 77, 0.32);
+}
+
+.emblem[data-role="witch"] {
+  color: #c9a6ff;
+  background: rgba(160, 120, 255, 0.13);
+  border-color: rgba(160, 120, 255, 0.34);
+}
+
+.emblem[data-role="jester"] {
+  color: #ffe58a;
+  background: rgba(240, 201, 139, 0.13);
+  border-color: rgba(240, 201, 139, 0.34);
+}
+
 .role-emblem {
   display: grid;
   place-items: center;
@@ -1346,6 +1370,27 @@ body[data-phase="night"] .moon {
   background: radial-gradient(circle at 34% 26%, rgba(131, 216, 189, 0.3), rgba(131, 216, 189, 0.05));
   border-color: rgba(131, 216, 189, 0.4);
   box-shadow: 0 22px 60px -26px rgba(131, 216, 189, 0.7), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.role-emblem[data-role="hunter"] {
+  color: #ffd8ae;
+  background: radial-gradient(circle at 34% 26%, rgba(255, 184, 77, 0.28), rgba(255, 184, 77, 0.05));
+  border-color: rgba(255, 184, 77, 0.4);
+  box-shadow: 0 22px 60px -26px rgba(255, 184, 77, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.role-emblem[data-role="witch"] {
+  color: #d9c2ff;
+  background: radial-gradient(circle at 34% 26%, rgba(160, 120, 255, 0.3), rgba(160, 120, 255, 0.05));
+  border-color: rgba(160, 120, 255, 0.42);
+  box-shadow: 0 22px 60px -26px rgba(160, 120, 255, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.role-emblem[data-role="jester"] {
+  color: #ffeeb0;
+  background: radial-gradient(circle at 34% 26%, rgba(240, 201, 139, 0.3), rgba(240, 201, 139, 0.05));
+  border-color: rgba(240, 201, 139, 0.42);
+  box-shadow: 0 22px 60px -26px rgba(240, 201, 139, 0.6), inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 /* -------------------------------- chat ---------------------------- */
@@ -2512,5 +2557,357 @@ body[data-phase="vote"] .phase-badge {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* ==================================================================
+   Lobby browser · reconnect · spectator · recap · witch potions
+   Added with the multi-user lobby work.
+   ================================================================== */
+
+/* ---------------------------- lobby browser ---------------------- */
+
+.browser {
+  grid-column: 1 / -1;
+  margin-top: 28px;
+  padding: 20px 22px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: linear-gradient(180deg, rgba(21, 29, 47, 0.72), rgba(13, 18, 32, 0.72));
+}
+
+.browser__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.browser__head h2 {
+  margin: 0;
+  font-size: 1.05rem;
+  letter-spacing: 0.01em;
+}
+
+.browser__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.browser__row {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: rgba(255, 255, 255, 0.02);
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.browser__row:hover {
+  border-color: var(--line-strong);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.browser__code {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 1.15rem;
+  letter-spacing: 0.16em;
+  color: var(--gold);
+}
+
+.browser__who {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.browser__who b {
+  font-weight: 600;
+  color: var(--paper);
+}
+
+.browser__who span {
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.browser__empty {
+  margin: 0;
+  padding: 16px 4px;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+/* ------------------------------ reconnect ------------------------ */
+
+.conn {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 16px;
+  padding: 11px 16px;
+  border-radius: var(--radius);
+  border: 1px solid rgba(255, 184, 77, 0.34);
+  background: rgba(255, 184, 77, 0.1);
+  color: #ffd9a3;
+  font-size: 0.9rem;
+}
+
+.conn b {
+  font-weight: 600;
+}
+
+.conn span:last-child {
+  color: rgba(255, 217, 163, 0.78);
+}
+
+.conn__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--amber);
+  animation: conn-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes conn-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.8); }
+}
+
+/* ------------------------------ spectator ------------------------ */
+
+.spectate-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+  padding: 10px 16px;
+  border-radius: var(--radius);
+  border: 1px solid rgba(169, 156, 255, 0.32);
+  background: rgba(169, 156, 255, 0.09);
+  color: #d6ccff;
+  font-size: 0.88rem;
+}
+
+.spectate-bar__icon {
+  color: var(--violet);
+}
+
+.spectate-bar button {
+  margin-left: auto;
+}
+
+/* ------------------------------ witch ---------------------------- */
+
+.potion-row {
+  display: flex;
+  gap: 8px;
+  margin: 10px 0 4px;
+  flex-wrap: wrap;
+}
+
+.potion {
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(160, 120, 255, 0.4);
+  background: rgba(160, 120, 255, 0.12);
+  color: #d9c2ff;
+  font-size: 0.78rem;
+  letter-spacing: 0.02em;
+}
+
+.potion.is-spent {
+  border-color: var(--line);
+  background: transparent;
+  color: var(--faint);
+  text-decoration: line-through;
+}
+
+/* ------------------------------ recap ---------------------------- */
+
+.recap {
+  margin-top: 26px;
+  padding-top: 22px;
+  border-top: 1px solid var(--line);
+  text-align: left;
+}
+
+.recap__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.recap__head h2 {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+.recap__mvp {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px 16px;
+  margin-bottom: 18px;
+  border-radius: var(--radius);
+  border: 1px solid rgba(240, 201, 139, 0.32);
+  background: rgba(240, 201, 139, 0.08);
+}
+
+.recap__mvp-label {
+  font-size: 0.72rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--gold-dim);
+}
+
+.recap__mvp b {
+  color: var(--gold);
+  font-size: 1rem;
+}
+
+.recap__mvp span:last-child {
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.recap__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 20px;
+}
+
+.recap__col h3 {
+  margin: 0 0 10px;
+  font-size: 0.82rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+
+.recap__col--wide {
+  grid-column: 1 / -1;
+}
+
+.recap__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.recap__death,
+.recap__swing {
+  display: grid;
+  grid-template-columns: auto 1fr auto auto;
+  align-items: baseline;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 0.86rem;
+}
+
+.recap__day {
+  font-size: 0.72rem;
+  letter-spacing: 0.06em;
+  color: var(--faint);
+  white-space: nowrap;
+}
+
+.recap__who {
+  color: var(--paper);
+  font-weight: 500;
+}
+
+.recap__role {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.recap__cause {
+  color: var(--faint);
+  font-size: 0.76rem;
+  text-align: right;
+}
+
+.recap__swing.is-right { border-left: 2px solid var(--village); }
+.recap__swing.is-wrong { border-left: 2px solid var(--wolf); }
+.recap__swing.is-jester { border-left: 2px solid var(--gold); }
+
+.recap__swing b {
+  color: var(--paper);
+  font-weight: 500;
+}
+
+.recap__verdict {
+  font-size: 0.74rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+
+.recap__swing.is-right .recap__verdict { color: var(--village); }
+.recap__swing.is-wrong .recap__verdict { color: var(--wolf); }
+
+.recap__pattern {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 0.84rem;
+}
+
+.recap__pattern b {
+  color: var(--paper);
+  font-weight: 500;
+}
+
+.recap__pattern span {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+/* The game-over card now scrolls: it carries the recap too. */
+.gameover__card {
+  max-height: min(88vh, 900px);
+  overflow-y: auto;
+}
+
+@media (max-width: 720px) {
+  .browser__row {
+    grid-template-columns: auto 1fr;
+  }
+
+  .browser__row button {
+    grid-column: 1 / -1;
+  }
+
+  .recap__death,
+  .recap__swing {
+    grid-template-columns: auto 1fr auto;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .conn__dot {
+    animation: none;
   }
 }

@@ -553,6 +553,34 @@ function nightChoice(ctx) {
     return scored[0]?.id || me.id;
   }
 
+  if (me.role === 'witch') {
+    // The witch does not pick a victim: she decides whether to spend a
+    // potion. Poison is aimed at the seat she distrusts most, the save at the
+    // seat she most believes; the controller decides which is worth it.
+    const feared = candidates
+      .map((p) => ({ id: p.id, score: (ctx.scoresRaw ? ctx.scoresRaw.get(p.id) || 0 : 0) + ctx.rng() * 0.5 }))
+      .sort((a, b) => b.score - a.score);
+    const trusted = candidates
+      .map((p) => ({ id: p.id, score: (ctx.scoresRaw ? -(ctx.scoresRaw.get(p.id) || 0) : 0) + ctx.rng() * 0.4 }))
+      .sort((a, b) => b.score - a.score);
+    return feared[0] ? { poisonTargetId: feared[0].id, saveTargetId: trusted[0] ? trusted[0].id : me.id } : null;
+  }
+
+  if (me.role === 'hunter') {
+    // The shot only fires on death, so aim at the seat the bot distrusted
+    // most when it last looked at the table.
+    const feared = candidates
+      .map((p) => ({ id: p.id, score: (ctx.scoresRaw ? ctx.scoresRaw.get(p.id) || 0 : 0) + ctx.rng() * 0.5 }))
+      .sort((a, b) => b.score - a.score);
+    return feared[0] ? feared[0].id : null;
+  }
+
+  if (me.role === 'jester') {
+    // A jester wants to look guilty without looking like they are trying to.
+    // Aim the "night action" at nobody: they have no power at all.
+    return null;
+  }
+
   if (me.role === 'seer') {
     // Investigate the person the bot trusts least, preferring unknowns.
     const scored = candidates.map((p) => {
@@ -1037,8 +1065,32 @@ function planFor(view) {
   }
 
   if (view.phase === 'night') {
-    const targetId = nightChoice(ctx);
-    if (targetId) steps.push({ type: 'night', targetId });
+    const choice = nightChoice(ctx);
+    if (me.role === 'witch') {
+      // Spend a potion only when it buys something: poison a seat the table
+      // already fears, save one it already trusts. Otherwise sit the night out
+      // so a potion is not wasted in the first minute of the game.
+      const potions = (view.you && view.you.potions) || { save: true, poison: true };
+      const danger = choice ? ctx.scoresRaw && ctx.scoresRaw.get(choice.poisonTargetId) : 0;
+      if (potions.poison && choice && danger >= 1.5) {
+        steps.push({ type: 'night', targetId: choice.poisonTargetId, potion: 'poison' });
+      } else if (potions.save && choice && ctx.knownWolves.size === 0 && (view.day || 1) >= 2) {
+        steps.push({ type: 'night', targetId: choice.saveTargetId, potion: 'save' });
+      } else {
+        steps.push({ type: 'night', targetId: null, potion: 'none' });
+      }
+      return steps;
+    }
+    if (me.role === 'hunter') {
+      // Aim during the night so the shot is ready the moment they die.
+      if (choice) steps.push({ type: 'aim', targetId: choice });
+      return steps;
+    }
+    if (me.role === 'jester') {
+      steps.push({ type: 'night', targetId: null, potion: 'none' });
+      return steps;
+    }
+    if (choice) steps.push({ type: 'night', targetId: choice });
     return steps;
   }
 
@@ -1434,7 +1486,16 @@ class BotController {
     }
     if (step.type === 'night' && game.phase === 'night') {
       if (player.nightAction) return;
+      if (step.potion) {
+        game.nightAct(playerId, step.targetId, { potion: step.potion });
+        return;
+      }
       if (game.players.get(step.targetId)?.alive) game.nightAct(playerId, step.targetId);
+      return;
+    }
+    if (step.type === 'aim' && player.role === 'hunter' && !player.revengeFired) {
+      if (game.players.get(step.targetId)?.alive) game.hunterAim(playerId, step.targetId);
+      return;
     }
   }
 

@@ -197,7 +197,8 @@ function simulateGame(playerCount, clock) {
   }
 
   assert.strictEqual(game.phase, 'over', `game finished (size ${playerCount})`);
-  assert.ok(['village', 'werewolf'].includes(game.winner));
+  // The jester wins by being banished, so there are three possible endings.
+  assert.ok(['village', 'werewolf', 'jester'].includes(game.winner), `winner was ${game.winner}`);
   return {
     winner: game.winner,
     days: game.day,
@@ -223,14 +224,15 @@ function simulateGame(playerCount, clock) {
 
   const games = results.length;
   const wolfWins = results.filter((r) => r.winner === 'werewolf').length;
-  const villageWins = games - wolfWins;
+  const jesterWins = results.filter((r) => r.winner === 'jester').length;
+  const villageWins = games - wolfWins - jesterWins;
   const avgDays = results.reduce((sum, r) => sum + r.days, 0) / games;
   const avgChat = results.reduce((sum, r) => sum + r.chat, 0) / games;
   const avgClaims = results.reduce((sum, r) => sum + r.claims, 0) / games;
   const avgAccusations = results.reduce((sum, r) => sum + r.accusations, 0) / games;
 
   console.log(`\n  ${games} simulated games in ${((Date.now() - started) / 1000).toFixed(1)}s`);
-  console.log(`  village wins ${((villageWins / games) * 100).toFixed(0)}% · werewolf wins ${((wolfWins / games) * 100).toFixed(0)}%`);
+  console.log(`  village wins ${((villageWins / games) * 100).toFixed(0)}% · werewolf wins ${((wolfWins / games) * 100).toFixed(0)}% · jester wins ${((jesterWins / games) * 100).toFixed(0)}%`);
   console.log(`  average ${avgDays.toFixed(1)} days · ${avgChat.toFixed(0)} chat lines · ${avgClaims.toFixed(1)} claims · ${avgAccusations.toFixed(1)} accusations\n`);
 
   // Bots are not tuned to a target win rate: the village genuinely does better
@@ -273,7 +275,7 @@ function simulateGame(playerCount, clock) {
 
   // Outcomes must vary with the deal, not collapse into one deterministic line.
   const winners = new Set(results.map((r) => r.winner));
-  assert.strictEqual(winners.size, 2, 'both factions can win across deals');
+  assert.ok(winners.has('village') && winners.has('werewolf'), 'both main factions can win across deals');
   check('outcomes vary with the deal');
 
   // A doctor may not cover the same person two nights running: otherwise a

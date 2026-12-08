@@ -71,7 +71,43 @@ const ROLES = {
     night: 'Choose who the pack should hunt tonight.',
     goal: 'Eliminate the villagers until the wolves outnumber them.',
   },
+  hunter: {
+    id: 'hunter',
+    name: 'Hunter',
+    team: 'village',
+    tagline: 'If I go, I do not go alone.',
+    description:
+      'You have no night action. The moment you are killed — by the pack or by the village — you take one last shot and bring someone with you.',
+    night: 'You sleep, but your finger stays on the trigger.',
+    goal: 'Find the wolves. Your death is a weapon — spend it well.',
+  },
+  witch: {
+    id: 'witch',
+    name: 'Witch',
+    team: 'village',
+    tagline: 'One save. One poison. Choose.',
+    description:
+      'You hold two potions for the whole game: one can save the player the wolves attack tonight, one kills any player you choose. Each is spent once and never returns.',
+    night: 'The wolves have chosen. Save them, poison someone, or do nothing.',
+    goal: 'Spend both potions well and live to see the village win.',
+  },
+  jester: {
+    id: 'jester',
+    name: 'Jester',
+    team: 'jester',
+    tagline: 'You want them to hate you.',
+    description:
+      'You are not on anyone’s side. You win the moment the village votes you out — so be as suspicious as you dare. If the game ends without your banishment, you lose.',
+    night: 'You sleep, dreaming of a gallows with your name on it.',
+    goal: 'Get yourself banished by the village.',
+  },
 };
+
+// Roles that act at night, in the order their choices matter.
+const NIGHT_ACTORS = ['werewolf', 'doctor', 'seer', 'witch'];
+// The pack. Everyone else counts towards the village population.
+const WOLF_TEAM = ['werewolf'];
+const VILLAGE_TEAM = ['villager', 'doctor', 'seer', 'hunter', 'witch'];
 
 /* ---------------------------- helpers ----------------------------- */
 
@@ -119,6 +155,14 @@ function suggestedRoles(playerCount) {
     // a doctor at this size the seer is simply unkillable and the game tilts.
     doctor: playerCount >= 6 ? 1 : 0,
     seer: playerCount >= 5 ? 1 : 0,
+    // The hunter is a pure upside for the village and rarely warps a table,
+    // so it appears as soon as there is room for it.
+    hunter: playerCount >= 7 ? 1 : 0,
+    // The witch is powerful enough to decide a game; keep her rare.
+    witch: playerCount >= 9 ? 1 : 0,
+    // A jester turns every vote into a trap. Only at larger tables, where a
+    // single wildcard does not dominate the discussion.
+    jester: playerCount >= 8 ? 1 : 0,
   };
 }
 
@@ -153,6 +197,7 @@ class Game {
     this.lastNight = null;
     this.lastSavedId = null;
     this.lastVerdict = null;
+    this.voteHistory = [];
     this.nightSettledAt = null;
     this.voteSettledAt = null;
     this.phaseExtended = false;
@@ -309,14 +354,23 @@ class Game {
       werewolf: clampInt(patch.werewolf ?? this.settings.werewolf, 1, 6),
       doctor: clampInt(patch.doctor ?? this.settings.doctor, 0, 3),
       seer: clampInt(patch.seer ?? this.settings.seer, 0, 3),
+      hunter: clampInt(patch.hunter ?? this.settings.hunter ?? 0, 0, 2),
+      witch: clampInt(patch.witch ?? this.settings.witch ?? 0, 0, 2),
+      jester: clampInt(patch.jester ?? this.settings.jester ?? 0, 0, 1),
     };
 
     // Keep at least one villager unless the host explicitly fills the lobby.
     const maxWolves = Math.max(1, Math.floor((Math.max(count, 5) - 1) / 2));
     next.werewolf = Math.min(next.werewolf, maxWolves);
-    while (next.werewolf + next.doctor + next.seer > Math.max(count, MIN_PLAYERS) && next.doctor + next.seer > 0) {
-      if (next.doctor > 0) next.doctor -= 1;
-      else next.seer -= 1;
+    // Drop the most exotic specials first when the table is too small for them.
+    const trimOrder = ['jester', 'witch', 'hunter', 'doctor', 'seer'];
+    while (
+      next.werewolf + next.doctor + next.seer + next.hunter + next.witch + next.jester >
+        Math.max(count, MIN_PLAYERS)
+    ) {
+      const victim = trimOrder.find((role) => next[role] > 0);
+      if (!victim) break;
+      next[victim] -= 1;
     }
 
     this.settings = next;
@@ -325,11 +379,17 @@ class Game {
   }
 
   roleSummary(count = this.players.size) {
-    const wolves = this.settings.werewolf;
-    const doctors = this.settings.doctor;
-    const seers = this.settings.seer;
-    const villagers = Math.max(0, count - wolves - doctors - seers);
-    return { werewolf: wolves, doctor: doctors, seer: seers, villager: villagers };
+    const { werewolf, doctor, seer, hunter = 0, witch = 0, jester = 0 } = this.settings;
+    const specials = werewolf + doctor + seer + hunter + witch + jester;
+    return {
+      werewolf,
+      doctor,
+      seer,
+      hunter,
+      witch,
+      jester,
+      villager: Math.max(0, count - specials),
+    };
   }
 
   validateStart(byId) {
@@ -337,11 +397,14 @@ class Game {
     if (this.phase !== 'lobby') return 'The game is already running.';
     const count = this.players.size;
     if (count < MIN_PLAYERS) return `You need at least ${MIN_PLAYERS} players to begin.`;
-    const { werewolf, doctor, seer } = this.settings;
+    const { werewolf, doctor, seer, hunter = 0, witch = 0, jester = 0 } = this.settings;
     if (werewolf < 1) return 'You need at least one werewolf.';
     if (werewolf >= count - werewolf) return 'Werewolves must be outnumbered by the village.';
-    if (werewolf + doctor + seer > count) return 'Too many special roles for this many players.';
-    if (count - werewolf - doctor - seer < 1) return 'Leave at least one plain villager in the game.';
+    const specials = werewolf + doctor + seer + hunter + witch + jester;
+    if (specials > count) return 'Too many special roles for this many players.';
+    // The jester is an extra faction, not a villager, so it does not count
+    // towards the village majority the wolves have to overcome.
+    if (count - specials < 1) return 'Leave at least one plain villager in the game.';
     return null;
   }
 
@@ -357,9 +420,10 @@ class Game {
     if (problem) return { error: problem };
 
     const roles = [];
-    for (let i = 0; i < this.settings.werewolf; i++) roles.push('werewolf');
-    for (let i = 0; i < this.settings.doctor; i++) roles.push('doctor');
-    for (let i = 0; i < this.settings.seer; i++) roles.push('seer');
+    const deal = ['werewolf', 'doctor', 'seer', 'hunter', 'witch', 'jester'];
+    for (const role of deal) {
+      for (let i = 0; i < (this.settings[role] || 0); i++) roles.push(role);
+    }
     while (roles.length < this.players.size) roles.push('villager');
 
     const dealt = shuffle(roles).slice(0, this.players.size);
@@ -374,12 +438,20 @@ class Game {
       player.knowledge = [];
       player.nightAction = null;
       player.vote = null;
+      player.potionsUsed = {};
+      player.revengeFired = false;
+      player.revengeTargetId = null;
+      player.diedOn = null;
+      player.privateLog = [];
     }
 
     this.winner = null;
     this.day = 1;
     this.lastNight = null;
     this.lastVerdict = null;
+    this.voteHistory = [];
+    this.startedAt = this.now();
+    this.endedAt = null;
     this.chat = [];
     this.log = [];
     this.pushLog('The village falls asleep. The game begins.', 'system');
@@ -527,12 +599,16 @@ class Game {
 
   /* ---- night ------------------------------------------------------ */
 
-  nightAct(playerId, targetId) {
+  nightAct(playerId, targetId, options = {}) {
     const player = this.players.get(playerId);
     if (!player) return { error: 'Unknown player.' };
     if (this.phase !== 'night') return { error: 'It is not night.' };
     if (!player.alive) return { error: 'The dead cannot act.' };
-    if (!['werewolf', 'doctor', 'seer'].includes(player.role)) return { error: 'You sleep through the night.' };
+    if (!NIGHT_ACTORS.includes(player.role)) return { error: 'You sleep through the night.' };
+
+    // The witch's potions are not target picks: they are decisions about
+    // someone else's choice, and each can only be spent once per game.
+    if (player.role === 'witch') return this.witchAct(player, targetId, options);
 
     const target = this.players.get(targetId);
     if (!target || !target.alive) return { error: 'Choose a living player.' };
@@ -560,10 +636,76 @@ class Game {
     return { ok: true };
   }
 
+  /**
+   * The witch holds one save and one poison for the entire game. Her save is
+   * only meaningful once the pack has chosen, so it is applied when the night
+   * resolves rather than on the pick itself.
+   */
+  witchAct(player, targetId, options = {}) {
+    const potions = this.witchPotions(player.id);
+    const action = options.potion || (targetId ? 'save' : 'none');
+
+    if (action === 'poison') {
+      if (!potions.poison) return { error: 'Your poison is already spent.' };
+      const target = this.players.get(targetId);
+      if (!target || !target.alive) return { error: 'Choose a living player.' };
+      if (target.id === player.id) return { error: 'You cannot poison yourself.' };
+      player.nightAction = { targetId: target.id, potion: 'poison' };
+      this.pushWitchLog(`${player.name} uncorked the poison.`, player);
+    } else if (action === 'save') {
+      if (!potions.save) return { error: 'Your saving draught is already spent.' };
+      // She does not know who the pack picked; she names the person she is
+      // willing to save, and it only matters if the pack chose them.
+      const target = this.players.get(targetId);
+      if (!target || !target.alive) return { error: 'Choose a living player.' };
+      player.nightAction = { targetId: target.id, potion: 'save' };
+      this.pushWitchLog(`${player.name} prepared a saving draught.`, player);
+    } else {
+      // Sitting out still counts as having acted, so the night can close.
+      player.nightAction = { targetId: null, potion: 'none' };
+    }
+
+    if (this.allNightActorsDone()) this.advance();
+    return { ok: true, potions: this.witchPotions(player.id) };
+  }
+
+  /** What is left in the witch's kit. Public only to the witch herself. */
+  witchPotions(playerId) {
+    const player = this.players.get(playerId);
+    const spent = (player && player.potionsUsed) || {};
+    return { save: !spent.save, poison: !spent.poison };
+  }
+
+  /** A private log line: only the witch (and the recap) ever sees these. */
+  pushWitchLog(text, player) {
+    if (!player) return;
+    player.privateLog = player.privateLog || [];
+    player.privateLog.push({ day: this.day, text });
+    if (player.privateLog.length > 20) player.privateLog.shift();
+  }
+
+  /**
+   * The hunter aims while alive; the shot fires the moment they die. Keeping
+   * the aim public to nobody and private to them preserves the surprise.
+   */
+  hunterAim(playerId, targetId) {
+    const player = this.players.get(playerId);
+    if (!player) return { error: 'Unknown player.' };
+    if (player.role !== 'hunter') return { error: 'Only the Hunter takes a shot.' };
+    if (!player.alive) return { error: 'Your shot is already spent.' };
+    if (player.revengeFired) return { error: 'You have already fired.' };
+    if (this.phase === 'lobby') return { error: 'The game has not begun.' };
+    if (targetId) {
+      const target = this.players.get(targetId);
+      if (!target || !target.alive) return { error: 'Choose a living player.' };
+      if (target.id === player.id) return { error: 'Aim at somebody else.' };
+    }
+    player.revengeTargetId = targetId || null;
+    return { ok: true, targetId: player.revengeTargetId };
+  }
+
   allNightActorsDone() {
-    const actors = this.living.filter((p) =>
-      ['werewolf', 'doctor', 'seer'].includes(p.role)
-    );
+    const actors = this.living.filter((p) => NIGHT_ACTORS.includes(p.role));
     if (!actors.length) return true;
     return actors.every((p) => p.nightAction);
   }
@@ -612,6 +754,17 @@ class Game {
         .map((p) => p.nightAction.targetId)
     );
 
+    // The witch decides after the pack, which is what makes her save worth
+    // holding: she can match the pack's pick, or undo it entirely.
+    const witch = this.living.find((p) => p.role === 'witch');
+    const witchAction = (witch && witch.nightAction) || null;
+    const witchSaves = new Set();
+    if (witchAction && witchAction.potion === 'save') {
+      witchSaves.add(witchAction.targetId);
+      witch.potionsUsed = { ...(witch.potionsUsed || {}), save: true };
+      this.pushWitchLog(`${witch.name} spent the saving draught.`, witch);
+    }
+
     const deaths = [];
     let saved = false;
     this.lastSavedId = null;
@@ -619,7 +772,9 @@ class Game {
     if (attackTargetId) {
       const victim = this.players.get(attackTargetId);
       if (victim && victim.alive) {
-        if (protectedIds.has(attackTargetId)) {
+        const doctored = protectedIds.has(attackTargetId);
+        const witched = witchSaves.has(attackTargetId);
+        if (doctored || witched) {
           saved = true;
           this.lastSavedId = attackTargetId;
         } else {
@@ -629,9 +784,39 @@ class Game {
       }
     }
 
-    this.lastNight = { day: this.day, deaths, saved };
+    // Poison lands regardless of protection — it is not a wound.
+    if (witchAction && witchAction.potion === 'poison' && witchAction.targetId) {
+      const poisoned = this.players.get(witchAction.targetId);
+      if (poisoned && poisoned.alive) {
+        witch.potionsUsed = { ...(witch.potionsUsed || {}), poison: true };
+        this.pushWitchLog(`${witch.name} poisoned ${poisoned.name}.`, witch);
+        this.kill(poisoned);
+        deaths.push({ id: poisoned.id, name: poisoned.name, role: poisoned.role, cause: 'poison' });
+      }
+    }
+
+    this.lastNight = { day: this.day, deaths: this.hunterRevenge(deaths), saved };
     this.checkWin();
     return this.lastNight;
+  }
+
+  /**
+   * The hunter takes someone with them. Returned as an extra death so dawn,
+   * the recap and the win check all see it without special-casing.
+   */
+  hunterRevenge(deaths) {
+    const extra = [];
+    for (const death of deaths) {
+      const player = this.players.get(death.id);
+      if (!player || player.role !== 'hunter' || player.revengeFired) continue;
+      player.revengeFired = true;
+      const target = this.players.get(player.revengeTargetId);
+      if (!target || !target.alive || target.id === player.id) continue;
+      this.kill(target);
+      extra.push({ id: target.id, name: target.name, role: target.role, cause: 'hunter' });
+      this.pushLog(`${player.name} was the Hunter — and took ${target.name} with them.`, 'death');
+    }
+    return [...deaths, ...extra];
   }
 
   pushDawnLog(report) {
@@ -654,6 +839,7 @@ class Game {
     player.vote = null;
     player.nightAction = null;
     player.roleRevealed = true;
+    player.diedOn = { day: this.day, phase: this.phase };
   }
 
   /* ---- day / vote -------------------------------------------------- */
@@ -716,25 +902,103 @@ class Game {
       reason = `${eliminated.name} was banished by the village.`;
     }
 
+    // The jester only ever wanted this. Being voted out is their win, and the
+    // game ends immediately: nothing else has happened yet.
+    this.voteHistory = this.voteHistory || [];
+    this.voteHistory.push({
+      day: this.day,
+      ballots,
+      counts: Object.fromEntries(counts),
+      skipped,
+      eliminated: eliminated
+        ? { id: eliminated.id, name: eliminated.name, role: eliminated.role }
+        : null,
+    });
+    if (this.voteHistory.length > 40) this.voteHistory.shift();
+
+    const jested = !!eliminated && eliminated.role === 'jester';
+
     if (eliminated) {
       this.kill(eliminated);
       this.pushLog(`${eliminated.name} was banished by the vote.`, 'death');
       this.pushLog(`${eliminated.name} was a ${ROLES[eliminated.role].name}.`, 'verdict');
     }
 
+    // Banishing the hunter is still killing the hunter: their shot fires from
+    // the gallows just as it would from the night's wounds.
+    const revenge = eliminated
+      ? this.hunterRevenge([
+          { id: eliminated.id, name: eliminated.name, role: eliminated.role, cause: 'vote' },
+        ]).filter((d) => d.id !== eliminated.id)
+      : [];
+
     this.lastVerdict = {
       eliminated: eliminated
         ? { id: eliminated.id, name: eliminated.name, role: eliminated.role }
         : null,
-      reason,
+      // Anybody the hunter took down on the way out.
+      revenge,
+      jester: jested,
+      reason: jested
+        ? `${eliminated.name} was banished — and was the Jester. They wanted exactly this.`
+        : reason,
       ballots,
       counts: Object.fromEntries(counts),
       skipped,
       day: this.day,
     };
 
+    if (jested) {
+      this.winner = 'jester';
+      this.phase = 'over';
+      this.phaseEndsAt = null;
+      this.pushLog('The Jester got what they wanted. The village danced to their tune.', 'end');
+      return this.lastVerdict;
+    }
+
     this.checkWin();
     return this.lastVerdict;
+  }
+
+  /**
+   * Every ballot ever cast, in a form the table can read back. This is the
+   * richest public signal in the game: who voted with whom, and who changed
+   * their mind once the numbers were clear.
+   */
+  votingRecord() {
+    return (this.voteHistory || []).slice(-40);
+  }
+
+  /**
+   * How each seat voted across the game, so a pattern is visible at a glance:
+   * "always voted with the wolves" is hard to see round by round.
+   */
+  votingPatterns() {
+    const byId = new Map();
+    for (const round of this.voteHistory || []) {
+      for (const ballot of round.ballots || []) {
+        if (!byId.has(ballot.voterId)) {
+          byId.set(ballot.voterId, {
+            playerId: ballot.voterId,
+            name: ballot.voterName,
+            votes: [],
+            skipped: 0,
+          });
+        }
+        const row = byId.get(ballot.voterId);
+        if (ballot.targetId === 'skip') {
+          row.skipped += 1;
+        } else {
+          const target = this.players.get(ballot.targetId);
+          row.votes.push({
+            day: round.day,
+            targetId: ballot.targetId,
+            targetName: target ? target.name : ballot.targetName || 'Unknown',
+          });
+        }
+      }
+    }
+    return [...byId.values()];
   }
 
   /* ---- win conditions ---------------------------------------------- */
@@ -742,8 +1006,11 @@ class Game {
   checkWin() {
     if (this.winner) return this.winner;
     const wolves = this.livingWolves.length;
+    // The jester counts in the living, but is on nobody's side; while they are
+    // alive the village still needs to outnumber the pack.
     const others = this.living.length - wolves;
     if (wolves === 0) {
+      // A living jester who never got banished simply loses alongside them.
       this.winner = 'village';
     } else if (wolves >= others) {
       this.winner = 'werewolf';
@@ -778,10 +1045,12 @@ class Game {
     this.lastNight = null;
     this.lastSavedId = null;
     this.lastVerdict = null;
+    this.voteHistory = [];
     this.claims = [];
     this.accusations = [];
     this.history = [];
     this.chat = [];
+    this.recap = null;
     this.customRoles = false;
     this.suggestRoles();
     this.pushLog('Everyone returns to the lobby for another round.', 'system');
@@ -931,14 +1200,150 @@ class Game {
     if (this.log.length > 60) this.log.splice(0, this.log.length - 60);
   }
 
+  /* ---- spectators ---------------------------------------------------- */
+
+  /**
+   * A spectator is somebody watching a game they are not playing in. They get
+   * the public board only: no roles, no night picks, no hidden chat. The dead
+   * are handled separately — they are still seated, and they already earned
+   * the right to see the truth.
+   */
+  spectatorView() {
+    const me = {
+      id: null,
+      name: 'Spectator',
+      role: null,
+      alive: false,
+      knowledge: [],
+      nightAction: null,
+      vote: null,
+      canSpeak: false,
+      spectating: true,
+    };
+    return this.buildView(null, { spectator: me });
+  }
+
+  /* ---- post-game recap ----------------------------------------------- */
+
+  /**
+   * The story of the game told back to the table: every death in order, every
+   * vote, every claim, and the calls that mattered. Built from data the engine
+   * already records, so it can never disagree with what happened.
+   */
+  buildRecap() {
+    if (this.recap) return this.recap;
+    if (this.phase !== 'over') return null;
+
+    const nameOf = (id) => {
+      const p = this.players.get(id);
+      return p ? p.name : 'Unknown';
+    };
+    const roleName = (role) => (ROLES[role] ? ROLES[role].name : role);
+
+    const deaths = [...this.players.values()]
+      .filter((p) => p.diedOn)
+      .sort((a, b) => (a.diedOn.day - b.diedOn.day) || 0)
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        role: p.role,
+        roleName: roleName(p.role),
+        team: ROLES[p.role] ? ROLES[p.role].team : null,
+        day: p.diedOn.day,
+        phase: p.diedOn.phase,
+        isBot: !!p.bot,
+      }));
+
+    const standings = [...this.players.values()].map((p) => ({
+      id: p.id,
+      name: p.name,
+      role: p.role,
+      roleName: roleName(p.role),
+      team: ROLES[p.role] ? ROLES[p.role].team : null,
+      alive: p.alive,
+      isBot: !!p.bot,
+      won: this.playerWon(p),
+    }));
+
+    // The moment the village got it wrong, and the moment they got it right.
+    const swings = (this.voteHistory || [])
+      .filter((round) => round.eliminated)
+      .map((round) => ({
+        day: round.day,
+        name: round.eliminated.name,
+        role: round.eliminated.role,
+        roleName: roleName(round.eliminated.role),
+        correct: round.eliminated.role === 'werewolf',
+        jester: round.eliminated.role === 'jester',
+      }));
+
+    const mvp = this.pickMvp(standings);
+
+    const durationMs = (this.endedAt || this.now()) - (this.startedAt || this.createdAt);
+
+    this.recap = {
+      winner: this.winner,
+      days: this.day,
+      durationMs,
+      deaths,
+      standings,
+      swings,
+      mvp,
+      claims: this.claims.slice(-20),
+      events: this.log.slice(-40),
+      votingPatterns: this.votingPatterns(),
+    };
+    return this.recap;
+  }
+
+  /** Did this seat end on the winning side? */
+  playerWon(player) {
+    if (!this.winner) return false;
+    if (player.role === 'jester') return this.winner === 'jester';
+    if (this.winner === 'jester') return false;
+    if (this.winner === 'werewolf') return player.role === 'werewolf';
+    return VILLAGE_TEAM.includes(player.role);
+  }
+
+  /**
+   * A light MVP: the winning-side player who read the table best. Wolves get
+   * credit for surviving; villagers for voting out actual wolves.
+   */
+  pickMvp(standings) {
+    if (!this.winner) return null;
+    const winners = standings.filter((s) => s.won && s.role);
+    if (!winners.length) return null;
+    const wolfVotes = new Map();
+    for (const round of this.voteHistory || []) {
+      if (!round.eliminated || round.eliminated.role !== 'werewolf') continue;
+      for (const b of round.ballots || []) {
+        if (b.targetId === round.eliminated.id) {
+          wolfVotes.set(b.voterId, (wolfVotes.get(b.voterId) || 0) + 1);
+        }
+      }
+    }
+    const scored = winners.map((s) => {
+      let score = s.alive ? 2 : 0; // survival matters
+      score += (wolfVotes.get(s.id) || 0) * 3; // voting out real wolves matters more
+      if (s.role === 'seer') score += 1;
+      return { ...s, score };
+    });
+    scored.sort((a, b) => b.score - a.score);
+    return scored[0] && scored[0].score > 0 ? scored[0] : winners[0];
+  }
+
   /* ---- views --------------------------------------------------------- */
 
   viewFor(playerId) {
-    const me = this.players.get(playerId) || null;
-    if (me) this.chatSeen.set(playerId, this.chat.length);
+    return this.buildView(playerId, {});
+  }
+
+  buildView(playerId, options = {}) {
+    const spectator = options.spectator || null;
+    const me = spectator || this.players.get(playerId) || null;
+    if (playerId) this.chatSeen.set(playerId, this.chat.length);
     const over = this.phase === 'over';
     const inGame = this.phase !== 'lobby' && this.phase !== 'over';
-    const spectator = !!me && inGame && !me.alive;
 
     const wolfTeammates =
       me && me.role === 'werewolf'
@@ -953,12 +1358,15 @@ class Game {
     }
 
     const players = [...this.players.values()].map((p) => {
+      // Spectators are strangers to the table: they get the public board only,
+      // so a stream or a friend watching cannot leak a role into a voice call.
       const revealRole =
-        over ||
-        !p.alive ||
-        (me && me.id === p.id) ||
-        (me && me.role === 'werewolf' && p.role === 'werewolf') ||
-        (me && !me.alive);
+        !spectator &&
+        (over ||
+          !p.alive ||
+          (me && me.id === p.id) ||
+          (me && me.role === 'werewolf' && p.role === 'werewolf') ||
+          (me && !me.alive));
 
       return {
         id: p.id,
@@ -1007,6 +1415,11 @@ class Game {
       roleGuide: ROLES,
       lastNight: this.lastNight,
       lastVerdict: this.lastVerdict,
+      // Public history, available to every viewer including spectators.
+      votingRecord: this.votingRecord(),
+      votingPatterns: this.votingPatterns(),
+      recap: this.phase === 'over' ? this.buildRecap() : null,
+      spectator: !!spectator,
       you: me
         ? {
             id: me.id,
@@ -1015,10 +1428,16 @@ class Game {
             alive: me.alive,
             knowledge: me.knowledge,
             nightAction: me.nightAction ? me.nightAction.targetId : null,
+            nightPotion: me.nightAction ? me.nightAction.potion || null : null,
+            actedTonight: !!me.nightAction,
             vote: me.vote,
             canSpeak:
               this.phase === 'lobby' ||
               (me.alive && !['reveal', 'night'].includes(this.phase)),
+            potions: me.role === 'witch' ? this.witchPotions(me.id) : null,
+            revengeTargetId: me.role === 'hunter' ? me.revengeTargetId || null : null,
+            revengeFired: !!me.revengeFired,
+            privateLog: me.privateLog || [],
           }
         : null,
       wolves: me && me.role === 'werewolf'

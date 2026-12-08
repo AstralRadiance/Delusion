@@ -27,6 +27,20 @@
     lastPhase: null,
     lastRole: null,
     stats: { players: 0, lobbies: 0 },
+    // Open tables from GET /api/lobbies. Null until the first fetch resolves,
+    // so the UI can tell "still loading" from "nobody is playing".
+    lobbies: null,
+    lobbiesError: null,
+    // Reconnect: how many times we have retried, and when the socket last
+    // dropped. A seat is never lost on a brief disconnect — the server holds
+    // it for a grace period and we resume with the stored token.
+    // The home-page error lives in state, not just in the DOM: the lobby
+    // browser re-renders this screen, and a message written straight into the
+    // element was silently wiped by the next paint.
+    homeError: '',
+    reconnecting: false,
+    reconnectAttempts: 0,
+    disconnectedAt: 0,
   };
 
   /* ------------------------------ helpers ------------------------- */
@@ -96,10 +110,13 @@
     doctor: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3.2 5 6.1v5.6c0 4 2.9 7.2 7 9.1 4.1-1.9 7-5.1 7-9.1V6.1L12 3.2Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M12 8.6v6.2M8.9 11.7h6.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>`,
     seer: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M2.6 12S6 5.8 12 5.8 21.4 12 21.4 12 18 18.2 12 18.2 2.6 12 2.6 12Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="1.1" fill="currentColor"/></svg>`,
     werewolf: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 21.2c-4.7 0-8.4-3.3-8.4-7.4 0-1.4.4-2.7 1.2-3.7l-1-4 3.7 1.7A8.7 8.7 0 0 1 12 6.6c1.6 0 3.1.4 4.5 1.2l3.7-1.7-1 4c.8 1 1.2 2.3 1.2 3.7 0 4.1-3.7 7.4-8.4 7.4Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="9.4" cy="12.1" r="1.15" fill="currentColor"/><circle cx="14.6" cy="12.1" r="1.15" fill="currentColor"/><path d="M9.8 15.6c.6.8 1.3 1.2 2.2 1.2s1.6-.4 2.2-1.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
+    hunter: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 20 9.5 14.5M14 3.8l6.2 6.2-2.6 2.6-6.2-6.2z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><circle cx="12" cy="12" r="6.6" stroke="currentColor" stroke-width="1.4" stroke-dasharray="1.6 2.4"/><circle cx="12" cy="12" r="1.1" fill="currentColor"/></svg>`,
+    witch: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9.4 3.6h5.2M10.2 3.6v3.1L6.4 13a5.6 5.6 0 1 0 11.2 0l-3.8-6.3V3.6" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M7.6 15.2c1.6 1.2 3 1.2 4.4 0s2.8-1.2 4.4 0" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="12" cy="9.4" r=".9" fill="currentColor"/></svg>`,
+    jester: `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 10.4c0-3.4 2.7-6.1 6-6.1s6 2.7 6 6.1" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M6 10.4c-1.6-.5-3 .6-3 2.1 0 1.4 1.1 2.4 2.5 2.4M18 10.4c1.6-.5 3 .6 3 2.1 0 1.4-1.1 2.4-2.5 2.4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M6.2 10.6c0 4 2.6 7.2 5.8 7.2s5.8-3.2 5.8-7.2" stroke="currentColor" stroke-width="1.5"/><circle cx="9.8" cy="13.2" r="1" fill="currentColor"/><circle cx="14.2" cy="13.2" r="1" fill="currentColor"/><path d="M9.6 16.4c1.5 1 3.3 1 4.8 0" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`,
   };
 
   const roleIcon = (role) => ICONS[role] || ICONS.villager;
-  const ROLE_ORDER = ['werewolf', 'seer', 'doctor', 'villager'];
+  const ROLE_ORDER = ['werewolf', 'seer', 'doctor', 'hunter', 'witch', 'jester', 'villager'];
 
   /* ------------------------- phase presentation ------------------- */
 
@@ -115,6 +132,23 @@
   };
 
   /* ------------------------------ render -------------------------- */
+
+  /**
+   * A visible connection state. Silently losing the socket used to look like
+   * the game freezing; now the table says what is happening and for how long.
+   */
+  function connectionHTML() {
+    if (S.reconnecting) {
+      const secs = S.disconnectedAt ? Math.round((Date.now() - S.disconnectedAt) / 1000) : 0;
+      return `<div class="conn conn--lost" role="status">
+        <span class="conn__dot"></span>
+        <b>Reconnecting…</b>
+        <span>${secs < 50 ? 'Holding your seat.' : 'Your seat is still yours for a little longer.'}</span>
+      </div>`;
+    }
+    if (!S.connected) return '';
+    return '';
+  }
 
   function render() {
     const active = document.activeElement;
@@ -133,7 +167,7 @@
     else if (S.view.phase === 'lobby') html = lobbyHTML(S.view);
     else html = gameHTML(S.view);
 
-    app.innerHTML = html;
+    app.innerHTML = connectionHTML() + html;
     restoreInputs();
     renderOverlays();
 
@@ -184,12 +218,83 @@
 
   /* ------------------------------- home --------------------------- */
 
+  /**
+   * The lobby browser. Static hosting has no /api/lobbies, so a failed fetch
+   * is the normal case there and simply hides the panel.
+   */
+  async function loadLobbies() {
+    if (S.localMode) return;
+    try {
+      const res = await fetch('/api/lobbies', { headers: { accept: 'application/json' } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json();
+      S.lobbies = Array.isArray(data.lobbies) ? data.lobbies : [];
+      S.lobbiesError = null;
+    } catch (err) {
+      S.lobbies = [];
+      S.lobbiesError = err.message;
+    }
+    if (!S.view) render();
+  }
+
+  function lobbiesHTML() {
+    if (S.localMode) return '';
+    if (S.lobbies === null) {
+      return `<section class="browser" aria-busy="true">
+        <div class="browser__head"><h2>Open tables</h2><span class="hint">Looking…</span></div>
+      </section>`;
+    }
+    const open = S.lobbies.filter((l) => !l.inProgress);
+    const live = S.lobbies.filter((l) => l.inProgress);
+
+    const row = (lobby) => `
+      <li class="browser__row" data-lobby="${esc(lobby.code)}">
+        <span class="browser__code">${esc(lobby.code)}</span>
+        <span class="browser__who">
+          <b>${esc(lobby.host)}</b>
+          <span>${lobby.humans} ${lobby.humans === 1 ? 'human' : 'humans'} · ${
+            lobby.players
+          }/${lobby.maxPlayers} seated</span>
+        </span>
+        ${
+          lobby.inProgress
+            ? `<button class="btn btn--ghost btn--xs" data-act="spectate" data-code="${esc(
+                lobby.code
+              )}" type="button">Watch</button>`
+            : `<button class="btn btn--secondary btn--xs" data-act="browse-join" data-code="${esc(
+                lobby.code
+              )}" type="button">Join</button>`
+        }
+      </li>`;
+
+    const body =
+      S.lobbies.length === 0
+        ? `<p class="browser__empty">${
+            S.lobbiesError
+              ? 'This build runs on a static host, so there are no shared tables to browse.'
+              : 'Nobody has a table open. Create one and it will appear here.'
+          }</p>`
+        : `<ul class="browser__list">
+             ${live.length ? open.map(row).join('') + live.map(row).join('') : open.map(row).join('')}
+           </ul>`;
+
+    return `<section class="browser">
+      <div class="browser__head">
+        <h2>Open tables</h2>
+        <button class="btn btn--ghost btn--xs" data-act="refresh-lobbies" type="button">Refresh</button>
+      </div>
+      ${body}
+    </section>`;
+  }
+
   function homeHTML() {
     const roles = [
       ['villager', 'Trust your instincts.', 'village'],
       ['seer', 'One truth each night.', 'village'],
-      ['doctor', 'One life, saved.', 'village'],
+      ['hunter', 'Takes one with them.', 'village'],
+      ['witch', 'One save, one poison.', 'village'],
       ['werewolf', 'Hide in plain sight.', 'werewolf'],
+      ['jester', 'Wants your vote.', 'jester'],
     ];
     return `
       <section class="home">
@@ -225,17 +330,19 @@
           <form class="join-row" id="joinForm" autocomplete="off">
             <div class="field">
               <label class="field__label" for="joinCode">Or join with a code</label>
-              <input class="input input--code" id="joinCode" maxlength="6" placeholder="ABCD" spellcheck="false" />
+              <input class="input input--code" id="joinCode" maxlength="4" placeholder="ABCD" spellcheck="false" inputmode="latin" autocapitalize="characters" />
             </div>
             <button class="btn btn--secondary" type="submit">Join lobby</button>
           </form>
-          <p class="form-error" id="homeError" role="alert" hidden></p>
+          <p class="form-error" id="homeError" role="alert"${S.homeError ? '' : ' hidden'}>${esc(
+            S.homeError
+          )}</p>
         </div>
 
         <aside class="home__panel">
           <div class="panel-heading">
             <h2>The cast</h2>
-            <p>Start simple — four roles, two goals.</p>
+            <p>Seven roles, three goals.</p>
           </div>
           <ul class="role-strip">
             ${roles
@@ -263,6 +370,8 @@
             </div>
           </div>
         </aside>
+
+        ${lobbiesHTML()}
 
         <section class="steps">
           <article class="step"><span class="step__num">01</span><h3>Gather</h3><p>Share a four-letter code. Everyone joins from a browser — phone or desktop.</p></article>
@@ -369,6 +478,9 @@
     werewolf: 'Kills one player each night. Knows the pack.',
     seer: 'Learns one player’s true nature each night.',
     doctor: 'Protects one player from the wolves each night.',
+    hunter: 'Takes one player with them when they die.',
+    witch: 'One save, one poison — each usable once.',
+    jester: 'Wins by getting themselves voted out.',
     villager: 'No power. Only instinct, argument and the vote.',
   };
 
@@ -391,9 +503,10 @@
         } aria-label="More ${label}">+</button>
       </div>`;
 
+    const ROLE_MAX = { werewolf: 6, seer: 3, doctor: 3, hunter: 2, witch: 2, jester: 1 };
     const configRows = ROLE_ORDER.map((role) => {
       const guide = view.roleGuide[role];
-      const max = role === 'werewolf' ? 6 : 3;
+      const max = ROLE_MAX[role] || 3;
       const editable = role !== 'villager';
       return `
         <div class="config-row">
@@ -420,13 +533,20 @@
             <h1 class="game__title">Make your introductions.</h1>
           </div>
           <div class="code-block">
-            <span class="code-block__label">Lobby code</span>
+            ${
+              S.localMode
+                ? `<span class="code-block__label">Table</span>
+            <div class="code-block__value">
+              <strong>Solo</strong>
+            </div>`
+                : `<span class="code-block__label">Lobby code</span>
             <div class="code-block__value">
               <strong id="lobbyCode">${esc(view.code)}</strong>
               <button class="icon-btn" data-act="copy-code" type="button" title="Copy code" aria-label="Copy code">
                 <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2.5" stroke="currentColor" stroke-width="1.7"/><path d="M15 6.5A2.5 2.5 0 0 0 12.5 4H6a2 2 0 0 0-2 2v6.5A2.5 2.5 0 0 0 6.5 15" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
               </button>
-            </div>
+            </div>`
+            }
             ${
               // A static host has no shared lobby to invite anyone to.
               S.localMode
@@ -492,9 +612,14 @@
             <div class="role-config ${isHost ? '' : 'is-locked'}">${configRows}</div>
             <div class="role-plan">
               <span class="chip chip--wolf">Werewolves <b>${plan.werewolf}</b></span>
-              <span class="chip chip--village">Village <b>${plan.villager + plan.seer + plan.doctor}</b></span>
+              <span class="chip chip--village">Village <b>${
+                plan.villager + plan.seer + plan.doctor + plan.hunter + plan.witch
+              }</b></span>
               ${plan.seer ? `<span class="chip">Seers <b>${plan.seer}</b></span>` : ''}
               ${plan.doctor ? `<span class="chip">Doctors <b>${plan.doctor}</b></span>` : ''}
+              ${plan.hunter ? `<span class="chip">Hunters <b>${plan.hunter}</b></span>` : ''}
+              ${plan.witch ? `<span class="chip">Witches <b>${plan.witch}</b></span>` : ''}
+              ${plan.jester ? `<span class="chip chip--jester">Jesters <b>${plan.jester}</b></span>` : ''}
               <span class="chip">${count} of ${view.settings.maxPlayers} seats</span>
             </div>
             ${
@@ -572,6 +697,10 @@
   function youCardHTML(view) {
     const me = view.you;
     if (!me) return '';
+    if (view.spectator) {
+      return `<header class="card__head"><h2>Watching</h2><span class="hint">Public board</span></header>
+        <p class="you-role__text">You are not seated at this table, so roles, night choices and hidden notes are not shown to you. Everything you can see, the whole village can see.</p>`;
+    }
     const guide = me.role ? view.roleGuide[me.role] : null;
     const alive = me.alive;
     const wolves = view.wolves || [];
@@ -633,6 +762,11 @@
   function actionCardHTML(view) {
     const me = view.you;
     if (!me) return '';
+    if (view.spectator) {
+      return `<div class="prompt-title">Spectating</div>
+        <p class="prompt-text">Watch the table work it out. You cannot speak, vote or act.</p>
+        <p class="prompt-note">${view.players.filter((p) => p.alive).length} alive · Day ${view.day || 1}</p>`;
+    }
 
     const alivePeers = view.players.filter((p) => p.alive && p.id !== me.id);
     const guide = me.role ? view.roleGuide[me.role] : null;
@@ -671,6 +805,44 @@
           <p class="prompt-note ${me.nightAction ? 'prompt-note--live' : ''}">${
             me.nightAction ? 'Your patient is safe. Waiting for dawn…' : 'No one protected yet.'
           }</p>`;
+      }
+      if (me.role === 'witch') {
+        const potions = me.potions || { save: true, poison: true };
+        const acted = !!me.nightAction || me.actedTonight;
+        return `<div class="prompt-title">The witch's table</div>
+          <p class="prompt-text">Two potions for the whole game. The save only matters if the wolves chose the same person; the poison never misses.</p>
+          <div class="potion-row">
+            <span class="potion ${potions.save ? '' : 'is-spent'}">Save ${potions.save ? '· ready' : '· spent'}</span>
+            <span class="potion ${potions.poison ? '' : 'is-spent'}">Poison ${potions.poison ? '· ready' : '· spent'}</span>
+          </div>
+          ${
+            potions.save
+              ? `<p class="prompt-note">Save tonight</p>${picker(view.players.filter((p) => p.alive), me.nightAction, 'Save')}`
+              : ''
+          }
+          ${
+            potions.poison
+              ? `<p class="prompt-note">Poison tonight</p>${picker(alivePeers, null, 'Poison').replace(
+                  /data-target="/g,
+                  'data-poison="'
+                )}`
+              : ''
+          }
+          <button type="button" class="btn btn--ghost btn--sm" data-act="witch-none">Hold both potions</button>
+          <p class="prompt-note">Night ends when you decide.</p>`;
+      }
+      if (me.role === 'hunter') {
+        return `<div class="prompt-title">Keep your aim</div>
+          <p class="prompt-text">You have no night action. But if you die — tonight or by vote — you take the person you are aiming at with you.</p>
+          ${picker(alivePeers, me.revengeTargetId, 'Aim')}
+          <p class="prompt-note ${me.revengeTargetId ? 'prompt-note--live' : ''}">${
+            me.revengeTargetId ? 'Your shot is ready.' : 'You have not aimed at anyone yet.'
+          }</p>`;
+      }
+      if (me.role === 'jester') {
+        return `<div class="prompt-title">You sleep — happily</div>
+          <p class="prompt-text">You have no power at night. Your whole game is getting the village to vote you out tomorrow.</p>
+          <p class="prompt-note">Be suspicious. But not so suspicious that they think you want it.</p>`;
       }
       if (me.role === 'seer') {
         if (me.nightAction) {
@@ -735,11 +907,19 @@
     const me = view.you;
     const phase = PHASES[view.phase] || PHASES.lobby;
     const banner = bannerFor(view);
+    const NIGHT_PICKERS = ['werewolf', 'doctor', 'seer', 'witch', 'hunter'];
     const targetable =
       me &&
       me.alive &&
-      ((view.phase === 'night' && ['werewolf', 'doctor'].includes(me.role)) || view.phase === 'vote');
-    const cta = view.phase === 'vote' ? 'Vote' : me?.role === 'doctor' ? 'Protect' : 'Hunt';
+      ((view.phase === 'night' && NIGHT_PICKERS.includes(me.role)) || view.phase === 'vote');
+    const CTA = {
+      werewolf: 'Hunt',
+      doctor: 'Protect',
+      seer: 'Investigate',
+      witch: 'Choose',
+      hunter: 'Aim',
+    };
+    const cta = view.phase === 'vote' ? 'Vote' : CTA[me?.role] || 'Choose';
     const showVotes = ['vote', 'verdict'].includes(view.phase);
 
     const boardHint = !me
@@ -748,16 +928,26 @@
         ? 'You are spectating'
         : view.phase === 'vote'
           ? 'Tap a player to vote'
-          : view.phase === 'night' && ['werewolf', 'doctor'].includes(me.role)
+          : view.phase === 'night' && NIGHT_PICKERS.includes(me.role)
             ? 'Tap a player to choose'
             : `${view.players.filter((p) => p.alive).length} alive`;
 
     const timer = view.phaseEndsAt ? `<span>${Math.ceil(timeLeft(view) / 1000)}s</span>` : '';
 
+    const spectatorBar = view.spectator
+      ? `<div class="spectate-bar" role="status">
+           <span class="spectate-bar__icon">◉</span>
+           <b>Spectating</b>
+           <span>You see the public board only — no roles, no night actions.</span>
+           <button class="btn btn--ghost btn--xs" data-act="leave-spectate" type="button">Stop watching</button>
+         </div>`
+      : '';
+
     const votesDisabled = !me || !me.alive || view.phase !== 'vote';
 
     return `
       <section class="game game--playing">
+        ${spectatorBar}
         <div class="game__head game__head--compact">
           <div class="phase-line">
             <span class="phase-badge">${esc(phase.label)}</span>
@@ -961,6 +1151,94 @@
       </section>`;
   }
 
+  /**
+   * The story of the game, told back to the table. Everything here comes from
+   * the engine's own record, so it can never disagree with what happened.
+   */
+  function recapHTML(view) {
+    const recap = view.recap;
+    if (!recap) return '';
+    const mins = Math.max(1, Math.round((recap.durationMs || 0) / 60000));
+    const me = view.you;
+
+    const deathLine = (d) => `
+      <li class="recap__death" data-role="${esc(d.role)}">
+        <span class="recap__day">Day ${d.day}</span>
+        <span class="recap__who">${esc(d.name)}</span>
+        <span class="recap__role">${esc(d.roleName)}</span>
+        <span class="recap__cause">${
+          d.phase === 'vote' ? 'banished' : d.phase === 'night' ? 'killed at night' : d.phase
+        }</span>
+      </li>`;
+
+    const swingLine = (sw) => `
+      <li class="recap__swing ${sw.correct ? 'is-right' : sw.jester ? 'is-jester' : 'is-wrong'}">
+        <span class="recap__day">Day ${sw.day}</span>
+        <span>${esc(sw.name)}</span>
+        <b>${sw.correct ? 'a werewolf' : esc(sw.roleName)}</b>
+        <span class="recap__verdict">${sw.correct ? 'correct' : sw.jester ? 'played' : 'wrong'}</span>
+      </li>`;
+
+    const patternLine = (row) => `
+      <li class="recap__pattern">
+        <b>${esc(row.name)}</b>
+        <span>${
+          row.votes.length
+            ? row.votes.map((v) => `D${v.day} → ${esc(v.targetName)}`).join(' · ')
+            : 'never voted'
+        }${row.skipped ? ` · skipped ×${row.skipped}` : ''}</span>
+      </li>`;
+
+    return `
+      <section class="recap">
+        <header class="recap__head">
+          <h2>The story of the game</h2>
+          <span class="hint">${recap.days} day${recap.days === 1 ? '' : 's'} · about ${mins} min</span>
+        </header>
+
+        ${
+          recap.mvp
+            ? `<div class="recap__mvp">
+                 <span class="recap__mvp-label">Table MVP</span>
+                 <b>${esc(recap.mvp.name)}</b>
+                 <span>${esc(recap.mvp.roleName)} · ${
+                   recap.mvp.alive ? 'survived' : 'died a hero'
+                 }${recap.mvp.id === (me && me.id) ? ' · that was you' : ''}</span>
+               </div>`
+            : ''
+        }
+
+        <div class="recap__grid">
+          <div class="recap__col">
+            <h3>Deaths, in order</h3>
+            ${
+              recap.deaths.length
+                ? `<ul class="recap__list">${recap.deaths.map(deathLine).join('')}</ul>`
+                : '<p class="hint">Nobody died. A remarkable village.</p>'
+            }
+          </div>
+
+          <div class="recap__col">
+            <h3>The votes that mattered</h3>
+            ${
+              recap.swings.length
+                ? `<ul class="recap__list">${recap.swings.map(swingLine).join('')}</ul>`
+                : '<p class="hint">No one was banished all game.</p>'
+            }
+          </div>
+
+          <div class="recap__col recap__col--wide">
+            <h3>Who voted for whom</h3>
+            ${
+              recap.votingPatterns && recap.votingPatterns.length
+                ? `<ul class="recap__list">${recap.votingPatterns.map(patternLine).join('')}</ul>`
+                : '<p class="hint">No votes were recorded.</p>'
+            }
+          </div>
+        </div>
+      </section>`;
+  }
+
   function overHTML(view) {
     const me = view.you;
     const wolves = view.players.filter((p) => p.role === 'werewolf');
@@ -998,6 +1276,7 @@
             ${column('Werewolves', wolves, view.winner === 'werewolf', 'werewolf')}
             ${column('Village', village, view.winner === 'village', 'village')}
           </div>
+          ${recapHTML(view)}
           <div class="gameover__actions">
             ${
               isHost
@@ -1038,6 +1317,10 @@
 
   socket.on('connect', () => {
     S.connected = true;
+    const wasReconnecting = S.reconnecting;
+    S.reconnecting = false;
+    clearInterval(S.reconnectTicker);
+    if (wasReconnecting && S.view) toast('Back in. Your seat was kept.', 'success');
     if (S.session) {
       socket.emit('lobby:resume', { code: S.session.code, token: S.session.token }, (res) => {
         if (res && res.ok) {
@@ -1055,6 +1338,39 @@
 
   socket.on('disconnect', () => {
     S.connected = false;
+    // Only treat it as a reconnect if we were actually in a game — a visitor
+    // on the home page does not need a "reconnecting" banner.
+    if (S.view || S.session) {
+      S.reconnecting = true;
+      S.disconnectedAt = Date.now();
+      render();
+      // Update the "holding your seat" line while we wait.
+      clearInterval(S.reconnectTicker);
+      S.reconnectTicker = setInterval(() => {
+        if (!S.reconnecting) return clearInterval(S.reconnectTicker);
+        const el = document.querySelector('.conn--lost span:last-child');
+        if (el) {
+          const secs = Math.round((Date.now() - S.disconnectedAt) / 1000);
+          el.textContent = secs < 50 ? 'Holding your seat.' : 'Your seat is still yours for a little longer.';
+        }
+      }, 1000);
+    }
+  });
+
+  socket.on('connect_error', () => {
+    S.connected = false;
+    if (S.view || S.session) {
+      S.reconnecting = true;
+      if (!S.disconnectedAt) S.disconnectedAt = Date.now();
+      render();
+    }
+  });
+
+  socket.on('mode', (mode) => {
+    if (mode && typeof mode.local === 'boolean') {
+      S.localMode = mode.local;
+      if (S.view) render();
+    }
   });
 
   socket.on('state', (view) => {
@@ -1119,6 +1435,7 @@
       return;
     }
     localStorage.setItem(NAME_KEY, name);
+    clearHomeError();
     const res = await call('lobby:create', { name });
     if (res.ok && res.session) {
       saveSession({ code: res.session.code, token: res.session.token, name: res.session.name });
@@ -1131,7 +1448,7 @@
   }
 
   async function joinLobby(codeRaw) {
-    const code = String(codeRaw || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    const code = String(codeRaw || '').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
     if (code.length < 4) {
       showHomeError('Lobby codes are four characters.');
       $('#joinCode')?.focus();
@@ -1144,6 +1461,7 @@
       return;
     }
     localStorage.setItem(NAME_KEY, name);
+    clearHomeError();
     const res = await call('lobby:join', { code, name });
     if (res.ok && res.session) {
       saveSession({ code: res.session.code, token: res.session.token, name: res.session.name });
@@ -1152,10 +1470,21 @@
   }
 
   function showHomeError(message) {
+    S.homeError = message || '';
     const el = $('#homeError');
     if (!el) return toast(message, 'error');
-    el.textContent = message;
-    el.hidden = false;
+    el.textContent = S.homeError;
+    el.hidden = !S.homeError;
+  }
+
+  function clearHomeError() {
+    if (!S.homeError) return;
+    S.homeError = '';
+    const el = $('#homeError');
+    if (el) {
+      el.textContent = '';
+      el.hidden = true;
+    }
   }
 
   async function copy(text, message) {
@@ -1199,6 +1528,41 @@
         if (!res.ok) action.disabled = false;
         return;
       }
+      if (act === 'refresh-lobbies') {
+        S.lobbies = null;
+        render();
+        return loadLobbies();
+      }
+      if (act === 'browse-join') {
+        const code = action.dataset.code;
+        const name = myName();
+        if (!name) {
+          showHomeError('Enter a name first, then pick a table.');
+          $('#homeName')?.focus();
+          return;
+        }
+        $('#joinCode').value = code;
+        S.drafts.joinCode = code;
+        return joinLobby(code);
+      }
+      if (act === 'spectate') {
+        const code = action.dataset.code;
+        const res = await call('lobby:spectate', { code });
+        if (res.ok) {
+          saveSession(null);
+          history.replaceState({}, '', `/watch/${code}`);
+          toast('Watching — you only see what everyone at the table sees.', 'info');
+        }
+        return;
+      }
+      if (act === 'leave-spectate') {
+        await call('lobby:stopSpectating');
+        S.view = null;
+        saveSession(null);
+        history.replaceState({}, '', '/');
+        render();
+        return loadLobbies();
+      }
       if (act === 'add-bots') return call('lobby:addBots', { count: 1 });
       if (act === 'remove-bot') return call('lobby:removeBot');
       if (act === 'fill-bots') {
@@ -1214,6 +1578,7 @@
         return call('player:claim', { role });
       }
       if (act === 'rematch') return call('lobby:rematch');
+      if (act === 'witch-none') return call('game:nightAction', { potion: 'none' });
       if (act === 'keep-talking') return call('game:keepTalking');
       if (act === 'skip') return call('game:skip');
       if (act === 'skip-vote') return call('game:vote', { targetId: 'skip' });
@@ -1221,8 +1586,10 @@
         await call('lobby:leave');
         saveSession(null);
         S.view = null;
+        S.lobbies = null;
         history.replaceState({}, '', '/');
         render();
+        loadLobbies();
         return;
       }
       if (act === 'reveal-ack') {
@@ -1243,16 +1610,31 @@
       }
     }
 
-    const target = event.target.closest('[data-target]');
+    const target = event.target.closest('[data-target], [data-poison]');
     if (target && S.view) {
-      const targetId = target.dataset.target;
       const me = S.view.you;
       if (!me || !me.alive) return;
+
+      // The witch's poison picker is separate from the save picker, so the two
+      // buttons on screen can never be confused for one another.
+      if (target.dataset.poison && S.view.phase === 'night') {
+        return call('game:nightAction', { targetId: target.dataset.poison, potion: 'poison' });
+      }
+
+      const targetId = target.dataset.target;
       if (S.view.phase === 'vote') {
         if (me.vote === targetId) return;
         return call('game:vote', { targetId });
       }
       if (S.view.phase === 'night') {
+        // The hunter's pick is an aim, not a kill: it fires when they die.
+        if (me.role === 'hunter') {
+          if (me.revengeTargetId === targetId) return;
+          return call('game:hunterAim', { targetId });
+        }
+        if (me.role === 'witch') {
+          return call('game:nightAction', { targetId, potion: 'save' });
+        }
         if (me.nightAction === targetId) return;
         if (me.role === 'seer' && me.nightAction) return;
         return call('game:nightAction', { targetId });
@@ -1295,12 +1677,12 @@
 
   document.addEventListener('input', (event) => {
     const el = event.target;
+    if (el.id === 'homeName') clearHomeError();
     if (el.id === 'joinCode') {
-      const cleaned = el.value.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 4);
+      const cleaned = el.value.toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
       el.value = cleaned;
       S.drafts.joinCode = cleaned;
-      const err = $('#homeError');
-      if (err) err.hidden = true;
+      clearHomeError();
     }
   });
 
@@ -1368,7 +1750,16 @@
   /* --------------------------- boot / routes ---------------------- */
 
   function bootRoute() {
-    const match = location.pathname.match(/^\/join\/([A-Za-z0-9]{4,6})/);
+    const watch = location.pathname.match(/^\/watch\/([A-Za-z]{4})$/i);
+    if (watch) {
+      socket.once('connect', () => {
+        socket.emit('lobby:spectate', { code: watch[1].toUpperCase() }, () => {});
+      });
+      if (socket.connected) {
+        socket.emit('lobby:spectate', { code: watch[1].toUpperCase() }, () => {});
+      }
+    }
+    const match = location.pathname.match(/^\/join\/([A-Za-z]{4})/i);
     const fromQuery = new URLSearchParams(location.search).get('lobby');
     const code = (match ? match[1] : fromQuery || '').toUpperCase();
     if (code && !S.session) {
@@ -1386,6 +1777,11 @@
   bootRoute();
   render();
   updateStats();
+  loadLobbies();
+  // Keep the list fresh while the player is looking at it.
+  setInterval(() => {
+    if (!S.view && document.visibilityState === 'visible') loadLobbies();
+  }, 20_000);
 
   window.addEventListener('beforeunload', () => {
     socket.emit('lobby:leave');
