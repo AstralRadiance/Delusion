@@ -324,4 +324,44 @@ check('the aftermath board reveals every role, and only then', () => {
 });
 
 
+check('the public board marks no wolf, and the wolf still sees its pack', () => {
+  // `isWolf` used to be `role === 'werewolf'` with no gate, so the spectator
+  // board — which is exactly what the browser-hosted build broadcasts to every
+  // guest — carried a flag pointing at the wolves. It is now gated on the same
+  // predicate that reveals a role.
+  const game = new Game('T');
+  for (const name of ['Ada', 'Bo', 'Cy', 'Di', 'Eve', 'Fay']) game.addPlayer({ name });
+  assert.ok(game.start(game.hostId).ok);
+
+  const publicBoard = game.spectatorView();
+  assert.strictEqual(
+    publicBoard.players.filter((p) => p.isWolf).length,
+    0,
+    'no seat is marked as a wolf on the public board'
+  );
+  assert.strictEqual(
+    publicBoard.players.filter((p) => p.role).length,
+    0,
+    'and no role appears'
+  );
+
+  const wolf = [...game.players.values()].find((p) => p.role === 'werewolf');
+  const pack = [...game.players.values()].filter((p) => p.role === 'werewolf' && p.alive);
+  const wolfView = game.viewFor(wolf.id);
+  assert.strictEqual(
+    wolfView.players.filter((p) => p.isWolf).length,
+    pack.length,
+    'the wolves still see their own pack marked'
+  );
+
+  // A dead seat is revealed, and must be marked consistently with its role.
+  const dead = [...game.players.values()].find((p) => p.role !== 'werewolf');
+  dead.alive = false;
+  const afterDeath = game.viewFor(wolf.id);
+  const deadSeat = afterDeath.players.find((p) => p.id === dead.id);
+  assert.strictEqual(deadSeat.role, dead.role, 'the dead are revealed');
+  assert.strictEqual(deadSeat.isWolf, false, 'and their wolf flag agrees with the role');
+});
+
+
 console.log(`\n${count} role and recap checks passed.`);

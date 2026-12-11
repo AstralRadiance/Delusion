@@ -109,16 +109,27 @@ in the build because it is designed to be public.
 
 **What guests can and cannot see.** A guest is sent the *public* board: seats,
 phase, the clock, votes, chat, the dead. It is the same view the server sends a
-spectator — no role is in it. Each guest's own role arrives once, at the deal, in
-a message sealed with a key derived from that seat's private token, so another
-guest reading the channel sees ciphertext. Seats that reconnect get their card
-resealed.
+spectator — no role is in it, and nothing in it marks who the wolves are.
+
+Everything private travels separately, sealed to a single seat with a key
+derived from that seat's own token, so another guest reading the channel sees
+ciphertext:
+
+- **the role card**, at the deal and again for a seat that reconnects
+- **the notes** — a seer's visions, the witch's private log — resent whenever
+  they change, because the board has nowhere to carry them
+
+Both use AES-GCM through `crypto.subtle`. Seats on a browser without WebCrypto
+fall back to a token-keyed stream cipher; the threat here is a curious player on
+the same channel, not a cryptanalyst, and the host can read the plaintext
+anyway.
 
 **The honest caveats**, because they matter more than a feature list:
 
 - **The host's tab is the authority.** It has to stay open. If it is closed or
   refreshed, the table ends and guests are told so. This is the price of having
-  no server.
+  no server. Closing it asks first, and a backgrounded tab catches its clock up
+  when it wakes rather than silently stalling the table.
 - **The host can read every role.** The engine is their tab, so a determined
   host can inspect their own traffic. Play with people you would play a board
   game with; the same is true of a physical game and a peeking dealer.
@@ -432,7 +443,20 @@ npm run test:online    # five browsers, one table, a whole game over fake Realti
 ```
 
 The online suite is the one to read if you want to know whether browser hosting
-actually works: it boots the real `dist/` five times in jsdom, hosts a table in
+actually works. It covers, among other things, the failures this code has
+already had:
+
+- a guest's role card **over real AES-GCM**, not just the fallback cipher the
+  rest of jsdom uses (that path had a crash in it, so no guest in a real browser
+  ever saw its role);
+- a **guest seer being told what she saw**, which needs knowledge to travel
+  separately from the public board;
+- **a guest still being able to act after a rematch**, when the epoch moves;
+- **a host action answering exactly once**, rather than twice with a spurious
+  "table did not answer" eight seconds later;
+- **no wolf marker on the public board**.
+
+ it boots the real `dist/` five times in jsdom, hosts a table in
 one page, joins from four more with the four-letter code, deals, plays a full
 game through nights and votes, and asserts that no living player's role ever
 appears in another page's board. The only fake is the Realtime hop — a

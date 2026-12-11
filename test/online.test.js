@@ -114,7 +114,7 @@ function createBroker() {
  * Boot the real static build in a jsdom page. Scripts are evaluated in order,
  * as the browser would.
  */
-async function openPage(label, broker) {
+async function openPage(label, broker, { withWebCrypto = false } = {}) {
   const html = read('dist/index.html');
   const dom = new JSDOM(html, {
     url: 'https://example.github.io/Delusion/',
@@ -129,6 +129,15 @@ async function openPage(label, broker) {
   // The only substitution: the real Supabase client is replaced with one that
   // talks to the in-process broker instead of the network.
   window.supabase = { createClient: () => broker.client || broker };
+  // jsdom ships `crypto.getRandomValues` but no `crypto.subtle`, so every
+  // other check exercises the fallback cipher. Real browsers take the AES-GCM
+  // path, which must not go untested; opt in where it matters.
+  if (withWebCrypto) {
+    const { webcrypto } = require('crypto');
+    Object.defineProperty(window, 'crypto', { value: webcrypto, configurable: true });
+    window.TextEncoder = TextEncoder;
+    window.TextDecoder = TextDecoder;
+  }
   // jsdom has no window.fetch; the UI's lobby fallback uses it.
   window.fetch = async () => {
     throw new Error('offline');
@@ -273,6 +282,26 @@ function click(page, sel) {
     for (const guest of guests) {
       assert.ok(/Morgan/.test(text(guest)), `${guest.label} sees the host`);
     }
+  });
+
+  check('a host action answers exactly once', async () => {
+    // Every host action used to call its callback twice: once with the real
+    // result, then eight seconds later with "the table did not answer",
+    // because an ack timer was registered for a move the host refereed
+    // itself. The second call toasted an error after every single action.
+    const replies = [];
+    await new Promise((resolve) => {
+      host.window.__delusionSocket
+        .timeout(8000)
+        .emit('lobby:addBots', { count: 1 }, (err, res) => {
+          replies.push({ err, res });
+          setTimeout(resolve, 9000);
+        });
+    });
+    assert.strictEqual(replies.length, 1, `one callback, not ${replies.length}`);
+    assert.strictEqual(replies[0].res.ok, true, 'and it carries the real result');
+    // Leave the table as we found it.
+    host.window.__delusionSocket.emit('lobby:removeBot', {}, () => {});
   });
 
   check('the lobby browser lists the table to a stranger', async () => {
@@ -425,6 +454,170 @@ function click(page, sel) {
       assert.ok(qa(page, '.team-col li').length === 5, `${page.label} sees all five roles revealed`);
     }
     console.log(`  result: ${overlay(host).match(/The wolves|The village|Jester/)?.[0]}`);
+  });
+
+  check('the sealed role card opens under real WebCrypto', async () => {
+    /*
+     * Every check above runs with jsdom's crypto, which has no `subtle`, so
+     * they all exercise the fallback cipher. Browsers take the AES-GCM path —
+     * and that path had a crash in it (`TextDecoder#encode`), so in a real
+     * browser no guest ever saw its own role. It stayed hidden because the
+     * suite could not reach the branch. This check reaches it.
+     */
+    const broker2 = createBroker();
+    const page = await openPage('aes', broker2, { withWebCrypto: true });
+    assert.ok(page.window.crypto.subtle, 'this page really has WebCrypto');
+    await until(() => q(page, '[data-act="create"]'), 'home renders');
+    type(page, '#homeName', 'Cryptic');
+    click(page, '[data-act="create"]');
+    await until(() => q(page, '#lobbyCode'), 'table opens');
+    const code = q(page, '#lobbyCode').textContent.trim();
+
+    const guest = await openPage('aes-guest', broker2, { withWebCrypto: true });
+    await until(() => q(guest, '#joinCode'), 'guest home');
+    type(guest, '#homeName', 'Sealed');
+    type(guest, '#joinCode', code);
+    q(guest, '#joinForm').dispatchEvent(
+      new guest.window.Event('submit', { bubbles: true, cancelable: true })
+    );
+    await until(() => /Make your introductions/.test(text(guest)), 'guest joins');
+
+    // Fill the rest with bots and deal.
+    await new Promise((resolve) =>
+      page.window.__delusionSocket.emit('lobby:addBots', { count: 3 }, resolve)
+    );
+    await until(() => /5 connected/.test(text(page)), 'five seated');
+    click(page, '[data-act="start"]');
+
+    await until(() => /Your role|The pack/.test(overlay(guest)), 'the guest card opens', 20000);
+    const role = q(guest, '.reveal__name')?.textContent.trim();
+    assert.ok(role, `the guest is shown a role (got "${role}")`);
+    assert.ok(
+      !/undefined|NaN|\[object/.test(role),
+      `the role is a real name, not a broken decode (got "${role}")`
+    );
+    console.log(`  decrypted over AES-GCM: ${role}`);
+    page.window.close();
+    guest.window.close();
+  });
+
+  check('after a rematch, guests can still act', async () => {
+    // The host raised the epoch on rematch and invalidated every stale move,
+    // but a guest never adopted the new number. It could see the new board
+    // and every action it sent was dropped in silence — the worst kind of
+    // bug, because the UI looked completely healthy.
+    const emit = (page, event, payload) =>
+      new Promise((resolve) => page.window.__delusionSocket.emit(event, payload, resolve));
+
+    const rematch = await emit(host, 'lobby:rematch', {});
+    assert.strictEqual(rematch.ok, true, 'the host can call a rematch');
+
+    // The lobby is open again; add a bot so the table can be dealt.
+    await emit(host, 'lobby:addBots', { count: 1 });
+    await sleep(400);
+
+    const hostEpoch = host.window.__delusionSocket.modeInfo();
+    void hostEpoch;
+
+    const start = await emit(host, 'lobby:start', {});
+    assert.strictEqual(start.ok, true, 'and deal again');
+
+    // A guest must now be able to act: its move has to carry the host's
+    // epoch, or the host discards it before the engine ever sees it.
+    const phaseOf = (page) => (q(page, '.phase-badge')?.textContent || '').trim();
+    await until(() => phaseOf(host) === 'Night', 'the second deal reaches night', 40000);
+    for (const page of [host, ...guests]) {
+      const ack = q(page, '[data-act="reveal-ack"]');
+      if (ack) click(page, ack);
+    }
+    await sleep(600);
+
+    // Find a guest that may act, and check the host's engine actually changed.
+    const before = host.window.__delusionSocket.modeInfo().seats;
+    let acted = false;
+    for (const guest of guests) {
+      const target = q(guest, '[data-target]');
+      if (!target) continue;
+      const res = await new Promise((resolve) => {
+        guest.window.__delusionSocket.emit('game:nightAction', { targetId: target.dataset.target }, resolve);
+      });
+      if (res && res.ok) {
+        acted = true;
+        break;
+      }
+    }
+    assert.ok(acted, 'a guest action was accepted after the rematch, not silently dropped');
+    assert.ok(before >= 5, 'the table is still seated');
+    console.log('  a guest moved successfully in round two');
+  });
+
+  check('a guest seer learns what it saw', async () => {
+    /*
+     * The board is public, so knowledge has nowhere to ride on it. It used to
+     * be sent exactly once, at the deal — when it is empty — so a guest seer
+     * investigated every night and was never told the answer. The role was
+     * simply unplayable outside a hosted server. Knowledge now travels in the
+     * same sealed envelope as the role card, resent whenever it changes.
+     */
+    const broker3 = createBroker();
+    let seated = null;
+    for (let attempt = 0; attempt < 14 && !seated; attempt += 1) {
+      const pages = [];
+      const page = await openPage(`seer-host-${attempt}`, broker3);
+      await until(() => q(page, '[data-act="create"]'), 'host home');
+      type(page, '#homeName', 'Dealer');
+      click(page, '[data-act="create"]');
+      await until(() => q(page, '#lobbyCode'), 'table opens');
+      const tableCode = q(page, '#lobbyCode').textContent.trim();
+      pages.push(page);
+      for (let i = 0; i < 4; i += 1) {
+        const guest = await openPage(`seer-${attempt}-${i}`, broker3);
+        await until(() => q(guest, '#joinCode'), 'guest home');
+        type(guest, '#homeName', `Seat${i}`);
+        type(guest, '#joinCode', tableCode);
+        q(guest, '#joinForm').dispatchEvent(
+          new guest.window.Event('submit', { bubbles: true, cancelable: true })
+        );
+        await until(() => /Make your introductions/.test(text(guest)), 'joins');
+        pages.push(guest);
+      }
+      await until(() => /5 connected/.test(text(page)), 'seated');
+      click(page, '[data-act="start"]');
+      await sleep(1600);
+      const roles = pages.map((p) => q(p, '.reveal__name')?.textContent.trim() || '');
+      const at = roles.indexOf('Seer');
+      // Seat 0 is the host; the bug is specifically about guests.
+      if (at > 0 && roles.filter((r) => r === 'Werewolf').length) {
+        seated = { pages, seer: pages[at], roles };
+      } else {
+        for (const p of pages) p.window.close();
+      }
+    }
+    assert.ok(seated, 'a table was dealt with a guest seer');
+
+    for (const page of seated.pages) {
+      const ack = q(page, '[data-act="reveal-ack"]');
+      if (ack) click(page, ack);
+    }
+
+    // Wait for the night, then look at somebody.
+    await until(
+      () => (q(seated.seer, '.phase-badge')?.textContent || '').trim() === 'Night',
+      'night falls',
+      40000
+    );
+    const pick = q(seated.seer, '[data-target]');
+    assert.ok(pick, 'the guest seer is offered somebody to investigate');
+    click(seated.seer, pick);
+
+    await until(
+      () => /Werewolf|Not a wolf/.test(seated.seer.doc.body.textContent),
+      'the guest seer is shown what she saw',
+      40000
+    );
+    const shown = seated.seer.doc.body.textContent.match(/Werewolf|Not a wolf/)[0];
+    console.log(`  the guest seer was told: ${shown}`);
+    for (const page of seated.pages) page.window.close();
   });
 
   check('leaving the table frees the seat', async () => {

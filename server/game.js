@@ -1396,7 +1396,11 @@ class Game {
         claim: p.claim,
         isYou: !!me && me.id === p.id,
         role: revealRole ? p.role : null,
-        isWolf: p.role === 'werewolf',
+        // Only ever true where the role is already visible. This field used
+        // to say `role === 'werewolf'` outright, which marked the wolves'
+        // seats on the spectator board — and the browser-hosted build sends
+        // exactly that board to every guest.
+        isWolf: revealRole && p.role === 'werewolf',
         votes: votes.get(p.id) || 0,
         hasVoted: !!p.vote,
         hasActed: !!p.nightAction,
