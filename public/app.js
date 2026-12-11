@@ -98,11 +98,15 @@
     return new Promise((resolve) => {
       socket.timeout(8000).emit(event, payload, (err, res) => {
         if (err) {
-          toast('The server did not answer. Check your connection.', 'error');
+          toast('The table did not answer. Check your connection.', 'error');
           return resolve({ ok: false });
         }
+        // A missing acknowledgement is not a refusal. The authority may well
+        // have applied the move and had only the reply dropped, so a guest is
+        // told the truth ("still waiting") rather than "that did not work".
         if (res && res.error) {
-          toast(res.error, 'error');
+          if (res.retry) toast('The table is slow to answer. Your move may still land.', 'info');
+          else toast(res.error, 'error');
           return resolve(res);
         }
         resolve(res || { ok: true });

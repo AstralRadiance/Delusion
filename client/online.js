@@ -378,7 +378,7 @@
           potions: truth === 'witch' ? myPotions : null,
           revengeTargetId: truth === 'hunter' ? myRevengeTarget : null,
           revengeFired: false,
-          privateLog: [],
+          privateLog: myPrivateLog,
           actedTonight: myNightAction !== null,
         },
         wolves: [],
@@ -413,13 +413,22 @@
 
     function unseal(token, sealed) {
       if (sealed && sealed.v === 1) return Promise.resolve(unsealFallback(token, sealed));
-      const enc = new TextDecoder();
+      // TextEncoder to make bytes, TextDecoder to read them back. Calling
+      // `.encode` on a decoder throws, and that threw on every real browser —
+      // this path only ever ran where crypto.subtle exists, which the test
+      // suite did not, so the fallback hid it.
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
       const b64 = (text) => Uint8Array.from(atob(text), (ch) => ch.charCodeAt(0));
       return (async () => {
-        const material = await crypto.subtle.digest('SHA-256', enc.encode(`delusion:${token}`));
+        const material = await crypto.subtle.digest('SHA-256', encoder.encode(`delusion:${token}`));
         const key = await crypto.subtle.importKey('raw', material, { name: 'AES-GCM' }, false, ['decrypt']);
-        const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64(sealed.iv) }, key, b64(sealed.data));
-        return JSON.parse(enc.decode(plain));
+        const plain = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: b64(sealed.iv) },
+          key,
+          b64(sealed.data)
+        );
+        return JSON.parse(decoder.decode(plain));
       })();
     }
 
@@ -488,6 +497,33 @@
       }
     }
 
+    /**
+     * What this seat has learned since the deal. The board is public, so a
+     * seer's vision has nowhere to ride on it; her private log and knowledge
+     * have to be sealed to her exactly like the role card was. Without this a
+     * guest seer investigates every night and is never told the answer, which
+     * makes the role unplayable outside a hosted server.
+     *
+     * Cheap enough to send on every change: a handful of short records.
+     */
+    async function sendSecretsToGuests() {
+      for (const [playerId, senderId] of S.guests) {
+        const player = S.game.players.get(playerId);
+        if (!player) continue;
+        const knowledge = (player.knowledge || []).slice(-12);
+        if (!knowledge.length && !(player.privateLog || []).length) continue;
+        try {
+          const sealed = await sealFor(player.token, {
+            knowledge,
+            privateLog: (player.privateLog || []).slice(-20),
+          });
+          send({ type: 'secrets', to: senderId, epoch: S.epoch, slot: sealed });
+        } catch (err) {
+          console.error('[delusion] could not seal this seat’s notes', err);
+        }
+      }
+    }
+
     /* ----------------------- host: the wire in ----------------------- */
 
     function onWire(msg) {
@@ -495,7 +531,19 @@
       if (S.role === 'guest') return onGuestWire(msg);
       if (S.role !== 'host') return;
       if (msg.to && msg.to !== 'host') return;
-      if (msg.epoch && msg.epoch !== S.epoch) return;
+      if (msg.epoch && msg.epoch > S.epoch) {
+        /*
+         * A guest is one round ahead of us. That happens after a rematch: the
+         * host raised the epoch, then reloaded, and its own counter came back
+         * at 1. Dropping the message (as this used to) leaves every guest
+         * unable to act for the rest of the night, with no error anywhere.
+         * A higher epoch is therefore adopted rather than refused — the
+         * stamps only exist to discard *stale* moves, not to gatekeeping.
+         */
+        S.epoch = msg.epoch;
+      } else if (msg.epoch && msg.epoch < S.epoch) {
+        return; // genuinely stale: a move from a round that is over
+      }
       if (msg.type === 'join') return hostAcceptJoin(msg);
       if (msg.type === 'hello') return hostResume(msg);
       if (msg.type === 'leave') return hostDropSeat(msg);
@@ -530,6 +578,13 @@
     function hostResume(msg) {
       const player = msg.token && S.game.findByToken(msg.token);
       if (!player) {
+        send({ type: 'reject', to: msg.from, error: 'lost' });
+        return;
+      }
+      // `findByToken` only searches seated players, so a swept seat is already
+      // a `lost` above. Kept explicit because seating a ghost would look
+      // exactly like a working reconnect.
+      if (!S.game.players.has(player.id)) {
         send({ type: 'reject', to: msg.from, error: 'lost' });
         return;
       }
@@ -648,6 +703,7 @@
     function hostApply(msg) {
       const result = hostRun(msg.action, msg.payload || {}, msg.seat);
       send({ type: 'ack', to: msg.from, ref: msg.ref, result });
+      sendSecretsToGuests();
       hostPushBoard();
     }
 
@@ -720,6 +776,7 @@
     // The guest's own private state. The host never receives any of this.
     let myRole = null;
     let myKnowledge = [];
+    let myPrivateLog = [];
     let myNightAction = null;
     let myPotions = { save: true, poison: true };
     let myRevengeTarget = null;
@@ -751,32 +808,69 @@
           .catch((err) => console.error('[delusion] could not open the sealed role card', err));
         return;
       }
+      if (msg.type === 'secrets' && S.session) {
+        unseal(S.session.token, msg.slot)
+          .then((packet) => {
+            myKnowledge = packet.knowledge || myKnowledge;
+            myPrivateLog = packet.privateLog || [];
+            if (lastBoard) emit('state', seatView(lastBoard, S.session.playerId));
+          })
+          .catch((err) => console.error('[delusion] could not open this seat’s notes', err));
+        return;
+      }
       if (msg.type === 'cleared') {
         myRole = null;
         myKnowledge = [];
+        myPrivateLog = [];
         myNightAction = null;
         myPotions = { save: true, poison: true };
         myRevengeTarget = null;
         return;
       }
       if (msg.type === 'ack') {
+        const meta = pendingMeta.get(msg.ref);
+        pendingMeta.delete(msg.ref);
+        const result = msg.result || { ok: true };
+        // The engine refused the move (wrong phase, already acted, dead).
+        // Undo the optimistic note, or this seat keeps showing "waiting for
+        // dawn" with no way to choose anybody, for the whole rest of the game.
+        if (!result.ok && meta) guestUndoLocal(meta.event, meta.data);
+
         const entry = pendingAcks.get(msg.ref);
         if (entry) {
           pendingAcks.delete(msg.ref);
           clearTimeout(entry.timer);
-          entry.resolve(msg.result || { ok: true });
+          entry.resolve(result);
         }
+        if (lastBoard && S.session) emit('state', seatView(lastBoard, S.session.playerId));
+        return;
       }
     }
 
     function onBoard(payload) {
       if (S.role !== 'guest' || !S.session || !payload || !payload.board) return;
       if (payload.epoch < S.epochSeen) return; // a stale round
-      S.epochSeen = payload.epoch;
+      if (payload.epoch > S.epochSeen) {
+        /*
+         * The host opened a new round. Every move this seat sends must carry
+         * the new epoch or the host discards it — `cleared` and `sealed` were
+         * bumped but this was not, so after a rematch a guest could see the
+         * board and still have every action silently ignored.
+         */
+        S.epoch = payload.epoch;
+        S.epochSeen = payload.epoch;
+      }
 
       const board = payload.board;
       lastBoard = board;
       const me = board.players.find((p) => p.id === S.session.playerId);
+
+      // A night action only exists for one night. Without this the last
+      // night's choice stayed in the mirror and the picker never came back.
+      if (board.phase !== 'night') {
+        myNightAction = null;
+        if (board.phase === 'over') myRevengeTarget = null;
+      }
 
       // A dead seat stops being able to act; mirror that locally.
       if (me && !me.alive && myNightAction) myNightAction = null;
@@ -784,6 +878,18 @@
       // Once the game is over the board is a full reveal, so the seat can take
       // its role from it even if the sealed card never arrived.
       if (board.phase === 'over' && me && me.role) myRole = me.role;
+
+      /*
+       * The host is authoritative about who is seated. If it hands us a
+       * playerId we do not have, our session is stale — a rejoin in another
+       * tab, or a reload that raced the welcome. Adopt it rather than render
+       * a board in which we are nobody, who cannot act.
+       */
+      if (!me && S.session.token) {
+        const mine = board.players.find((p) => p.name === S.session.name && !p.isBot);
+        if (mine) S.session = { ...S.session, playerId: mine.id };
+      }
+
       const view = seatView(board, S.session.playerId);
       emit('state', view);
       emit('presence', {
@@ -796,6 +902,8 @@
     }
 
     const pendingAcks = new Map();
+    /** What each in-flight action was, so a refusal can be undone locally. */
+    const pendingMeta = new Map();
 
     function guestRequest(type, payload, timeoutMs = 6000) {
       return new Promise((resolve) => {
@@ -889,6 +997,7 @@
       S.session = null;
       myRole = null;
       myKnowledge = [];
+      myPrivateLog = [];
       myNightAction = null;
       writeTable(null);
       emit('mode', { local: false, online: true, hosting: false });
@@ -986,9 +1095,16 @@
               return respond({ ok: false, error: 'You are not at a table.' });
             }
 
-            // The guest's private bits are updated optimistically so the UI
-            // can show "ready" the moment they act; the board confirms it.
-            if (S.role === 'guest') guestNoteLocal(event, data);
+            // The host is the authority, so its own moves are refereed here
+            // and answered at once. There is nobody to wait for, which means
+            // no ack timer — a timer registered anyway fires eight seconds
+            // later and calls back a second time with "the table did not
+            // answer". That toast landed after every single host action.
+            if (S.role === 'host') {
+              const result = hostRun(event, data, S.hostSeatId);
+              hostPushBoard();
+              return setTimeout(() => respond(result), 0);
+            }
 
             const ref = `a${++ackSeq}`;
             if (cb) {
@@ -996,16 +1112,19 @@
                 resolve: respond,
                 timer: setTimeout(() => {
                   pendingAcks.delete(ref);
-                  respond({ ok: false, error: 'The table did not answer. Check your connection.' });
+                  respond({
+                    ok: false,
+                    error: 'The table did not answer. Check your connection.',
+                    retry: true,
+                  });
                 }, settings.ackTimeoutMs),
               });
             }
 
-            if (S.role === 'host') {
-              const result = hostRun(event, data, S.hostSeatId);
-              hostPushBoard();
-              return setTimeout(() => respond(result), 0);
-            }
+            // The board is the truth. The local note is only an optimistic
+            // hint, so it still wants to know whether the move was accepted.
+            pendingMeta.set(ref, { event, data, seat: S.session.playerId, sentAt: Date.now() });
+            guestNoteLocal(event, data);
 
             send({
               type: 'action',
@@ -1027,8 +1146,15 @@
         if (data.potion === 'none') myNightAction = null;
         else myNightAction = data.targetId || null;
       }
-      if (event === 'game:vote') myNightAction = myNightAction; // votes ride the board
       if (event === 'game:hunterAim') myRevengeTarget = data.targetId || null;
+    }
+
+    /** Put the optimistic note back if the authority refused the move. */
+    function guestUndoLocal(event) {
+      if (event === 'game:nightAction') myNightAction = null;
+      // A hunter's aim lives in the engine and arrives on the sealed card, so
+      // the local copy is only a hint; clearing it lets the picker come back.
+      if (event === 'game:hunterAim') myRevengeTarget = null;
     }
 
     socket.lobbies = directoryRows;
@@ -1048,15 +1174,34 @@
      * let the bots think, and push a fresh board only when something moved.
      */
     let lastPhase = null;
+    let lastTick = Date.now();
     setInterval(() => {
       if (S.role !== 'host' || !S.game) return;
       if (S.game.phase === 'lobby') return;
-      let changed = S.game.tick();
+
+      /*
+       * A host's tab is a server, and browsers throttle hidden tabs — a
+       * backgrounded table can drift by whole phases, and its guests see a
+       * clock that has stopped. So this does not assume the interval fired on
+       * time: it ticks once per skipped beat, bounded, so a tab that was
+       * asleep for a minute catches up over the next few seconds instead of
+       * jumping. `tick()` reads the real clock, so one call is usually enough;
+       * the loop is for the multi-phase gaps.
+       */
+      const now = Date.now();
+      const skipped = Math.min(Math.floor((now - lastTick) / 250), 8);
+      lastTick = now;
+
+      let changed = false;
+      for (let i = 0; i <= skipped; i += 1) {
+        if (S.game.tick()) changed = true;
+      }
       if (S.game.bots.length) {
         const before = S.game.phase;
         hostTick();
         if (S.game.phase !== before) changed = true;
       }
+      if (S.game.phase === 'lobby') return;
       // A new view is also needed when a bot speaks in a quiet discussion.
       if (!changed) {
         for (const player of S.game.players.values()) {
@@ -1069,9 +1214,27 @@
       if (S.game.phase !== lastPhase) {
         lastPhase = S.game.phase;
         changed = true;
+        // A phase turn is when knowledge lands: dawn reveals the dead, and a
+        // seer's vision resolves. Re-seal before the board goes out.
+        if (S.game.phase !== 'lobby') sendSecretsToGuests();
       }
       if (changed) hostPushBoard();
     }, 250);
+
+    /*
+     * Closing the host's tab ends the table for everyone. The browser asks
+     * before it unloads, which is the only chance to say so — a host who taps
+     * the wrong tab button should find out before it happens, not after.
+     */
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('beforeunload', (event) => {
+        if (S.role !== 'host' || !S.game) return undefined;
+        if (S.game.phase === 'lobby' && S.guests.size === 0) return undefined;
+        event.preventDefault();
+        event.returnValue = 'This tab is hosting the table. Closing it ends the game for everyone.';
+        return event.returnValue;
+      });
+    }
 
     startPresence();
     // `spectate: false` is honest: in this mode somebody's tab is the
