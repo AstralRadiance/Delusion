@@ -69,6 +69,14 @@
     }
   }
 
+  /**
+   * Role guide entries come across the wire, and a name can be missing for a
+   * role this build does not know (a newer host, a stale cached bundle). Read
+   * it defensively: one unknown role should cost that line, not the render.
+   */
+  const roleInfo = (guide, role) =>
+    (guide && role && guide[role]) || { name: String(role || 'Unknown'), team: 'village', tagline: '', description: '' };
+
   const esc = (value) =>
     String(value ?? '').replace(/[&<>"']/g, (ch) => ({
       '&': '&amp;',
@@ -174,7 +182,26 @@
     let html = '';
     if (!S.view) html = homeHTML();
     else if (S.view.phase === 'lobby') html = lobbyHTML(S.view);
-    else html = gameHTML(S.view);
+    else {
+      /*
+       * The game screen is the one place a bad value can take the whole page
+       * with it: the board, the chat and the overlay are all built from state
+       * that arrives over the wire. If anything in it throws, keep the seat and
+       * show what is known rather than a blank document — a blank page during
+       * the day looks like the game died, and the player has no way to tell a
+       * rendering fault from a lost connection.
+       */
+      try {
+        html = gameHTML(S.view);
+      } catch (error) {
+        console.error('[delusion] the game screen failed to render', error);
+        html = fallbackHTML(S.view, error);
+        if (!S.renderFailed) {
+          S.renderFailed = true;
+          toast('Something went wrong drawing the table. Your seat is safe — refreshing will rejoin.', 'error', 8000);
+        }
+      }
+    }
 
     app.innerHTML = connectionHTML() + html;
     restoreInputs();
@@ -194,6 +221,33 @@
 
     scrollChats();
     updateStats();
+  }
+
+  /**
+   * The minimum that keeps a seat playable when the full screen cannot draw:
+   * the phase, the clock, the seats, and the chat. Deliberately plain HTML so
+   * it cannot fail the same way the thing that just failed did.
+   */
+  function fallbackHTML(view, error) {
+    const seats = (view.players || [])
+      .map(
+        (p) =>
+          `<li>${esc(p.name)}${p.alive ? '' : ' · dead'}${p.isYou ? ' · you' : ''}${
+            p.role ? ` · ${esc(p.role)}` : ''
+          }</li>`
+      )
+      .join('');
+    return `<section class="game game--fallback">
+      <header class="game-head">
+        <h1>The table</h1>
+        <span class="phase-badge">${esc(view.phase)}</span>
+      </header>
+      <p class="prompt-text">This screen could not draw itself just now. Your seat is still held, and the rest of the table is unaffected.</p>
+      <p class="prompt-note">${esc(String((error && error.message) || 'Unknown error').slice(0, 160))}</p>
+      <ul class="fallback-seats">${seats}</ul>
+      <div class="chat-scroll">${chatHTML(view.chat || [], view.you?.id)}</div>
+      <button class="btn btn--secondary" data-act="leave" type="button">Leave table</button>
+    </section>`;
   }
 
   function restoreInputs() {
@@ -680,10 +734,30 @@
    * deadline is right even when the two machines disagree.
    */
   function gameNow() {
+    /*
+     * An estimate of the authority's clock, in the authority's units.
+     *
+     * `serverNow` is the moment the view was built, so the current server time
+     * is that stamp plus however long ago it arrived. `clockOffset` is
+     * `serverNow - Date.now()` sampled when the phase changed: positive when
+     * the server is ahead of this machine. Adding it converts a local reading
+     * into a server one — subtracting it (as this did) doubles the error
+     * instead of cancelling it.
+     *
+     * In the host's own tab the two clocks are the same clock, so the offset
+     * is ~0 and the old sign was invisible; the countdown still ran at the
+     * wrong rate whenever a tick was late, which is what made it look like it
+     * was stalling. On a guest whose clock is off it was simply wrong.
+     */
     const view = S.view;
     if (!view || !view.serverNow) return Date.now();
     const age = S.viewReceivedAt ? Date.now() - S.viewReceivedAt : 0;
-    return view.serverNow + Math.max(0, age) - (S.clockOffset || 0);
+    return view.serverNow + Math.max(0, age);
+  }
+
+  /** Local time, corrected onto the authority's clock. */
+  function serverNow() {
+    return Date.now() + (S.clockOffset || 0);
   }
 
   function timeLeft(view) {
@@ -916,7 +990,9 @@
     if (view.phase === 'dawn') {
       const n = view.lastNight;
       const lines = n && n.deaths.length
-        ? n.deaths.map((d) => `${esc(d.name)} was a ${esc(view.roleGuide[d.role].name)}.`).join(' ')
+        ? n.deaths
+            .map((d) => `${esc(d.name)} was a ${esc(roleInfo(view.roleGuide, d.role).name)}.`)
+            .join(' ')
         : 'Nobody died in the night.';
       return `<div class="prompt-title">The dawn report</div>
         <p class="prompt-text">${lines}</p>
@@ -1098,7 +1174,7 @@
 
   function revealHTML(view) {
     const me = view.you;
-    const guide = view.roleGuide[me.role];
+    const guide = roleInfo(view.roleGuide, me.role);
     const isWolf = me.role === 'werewolf';
     const pack = view.wolves || [];
     const others = pack.filter((w) => w.id !== me.id);
@@ -1133,7 +1209,7 @@
 
   function verdictHTML(view) {
     const v = view.lastVerdict;
-    const guide = v.eliminated ? view.roleGuide[v.eliminated.role] : null;
+    const guide = v.eliminated ? roleInfo(view.roleGuide, v.eliminated.role) : null;
     const byTarget = new Map();
     for (const b of v.ballots) {
       const key = b.targetId;
@@ -1435,6 +1511,7 @@
       }
       S.view = view;
       S.ready = true;
+      S.renderFailed = false;
       if (S.session && S.session.code !== view.code) {
         saveSession({ ...S.session, code: view.code });
       }
