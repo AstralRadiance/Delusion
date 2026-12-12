@@ -473,6 +473,7 @@ class Game {
       for (const p of this.players.values()) p.nightAction = null;
       this.pushLog(`Night ${this.day} falls over the village.`, 'night');
     }
+    if (phase === 'discuss') this.discussExtendedMs = 0;
     if (phase === 'vote') {
       this.voteSettledAt = null;
       for (const p of this.players.values()) p.vote = null;
@@ -533,14 +534,20 @@ class Game {
    * a discussion: the conversation keeps going instead of the timer cutting
    * somebody off mid-sentence. Capped so the table can never be held hostage.
    */
-  extendPhase(extraMs = 0, capMs = 45000) {
+  extendPhase(extraMs = 0, capMs = 0) {
     if (!this.phaseEndsAt) return false;
     const lengthMs = (this.phaseDuration || 0) * 1000;
     if (extraMs <= 0 || lengthMs <= 0) return false;
-    const nextMs = Math.min(capMs, lengthMs + extraMs);
-    if (nextMs <= lengthMs) return false;
-    this.phaseDuration = Math.round(nextMs / 1000);
-    this.phaseEndsAt = this.now() + nextMs;
+    /*
+     * `capMs` used to be a ceiling on the *total* phase length (45000). A
+     * normal discussion is 90s, so the cap was already exceeded and the
+     * extension became a no-op — while `keepTalking` still returned ok. The
+     * cap is therefore a ceiling on the *extra* time, or on the total only
+     * when a caller asks for one.
+     */
+    const extra = capMs > 0 ? Math.min(capMs, extraMs) : extraMs;
+    this.phaseDuration = Math.round((lengthMs + extra) / 1000);
+    this.phaseEndsAt = this.now() + lengthMs + extra;
     this.phaseExtended = true;
     return true;
   }
@@ -554,7 +561,7 @@ class Game {
     const player = this.players.get(byId);
     if (!player || !player.alive) return { error: 'The dead cannot ask for the floor.' };
     if (this.phaseExtended) return { error: 'The table already gave you extra time.' };
-    this.extendPhase(20000);
+    if (!this.extendPhase(20000)) return { error: 'There is no time left to extend.' };
     this.pushLog(`${player.name} asked for more time.`, 'info');
     return { ok: true };
   }
@@ -1185,12 +1192,25 @@ class Game {
     this.chat.push(message);
     if (this.chat.length > 80) this.chat.splice(0, this.chat.length - 80);
 
-    // Talking takes time. When a human speaks late in a discussion, give the
-    // room space to answer instead of cutting the conversation off — capped,
-    // so nobody can hold the table hostage.
+    /*
+     * Talking takes time. When a human speaks late in a discussion, give the
+     * room space to answer instead of cutting somebody off mid-sentence.
+     *
+     * The cap has to be measured against how far this phase has *already*
+     * been stretched, not against its length: a busy table can otherwise add
+     * twenty seconds per message, forever. `discussExtendedMs` is the budget;
+     * once it is spent, late chatter no longer moves the clock.
+     */
     if (this.phase === 'discuss' && !player.bot) {
       const remaining = this.remainingMs();
-      if (remaining !== null && remaining < 12000) this.extendPhase(20000);
+      const spent = this.discussExtendedMs || 0;
+      const budget = 45_000;
+      if (remaining !== null && remaining < 12_000 && spent < budget) {
+        const extra = Math.min(20_000, budget - spent);
+        const before = this.phaseEndsAt;
+        if (this.extendPhase(extra)) this.discussExtendedMs = spent + extra;
+        void before;
+      }
     }
     return message;
   }
@@ -1412,6 +1432,10 @@ class Game {
       phase: this.phase,
       day: this.day,
       phaseEndsAt: this.phaseEndsAt,
+      // The UI offers "Keep talking" only while it is still available; without
+      // this flag it offered the button all discussion, and pressing it after
+      // an extension answered "the table already gave you extra time".
+      phaseExtended: !!this.phaseExtended,
       phaseDuration: this.phaseDuration || 0,
       // Clock reference for every remote viewer. `serverNow` is the moment the
       // view was built; `phaseStartedAt` lets a client that never sees a second

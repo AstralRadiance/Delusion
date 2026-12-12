@@ -376,6 +376,71 @@ function simulateGame(playerCount, clock) {
     check('a player can extend the discussion once');
   }
 
+  /*
+   * The normal discussion is 90s and there is no multi-human cap on it. The
+   * extension used to treat its 45s argument as a ceiling on the *total*
+   * length, so on a real 90s discussion it computed "no change" and returned
+   * false — while keepTalking still answered ok, and the UI still offered the
+   * button because phaseExtended was never in the view.
+   */
+  {
+    const game = new Game('TALK2', { now: () => 7_000_000 });
+    for (let i = 0; i < 5; i++) game.addPlayer({ name: `P${i}` });
+    for (const p of game.players.values()) p.connected = true;
+    game.start(game.hostId);
+    game.phase = 'discuss';
+    game.phaseDuration = 90;
+    game.phaseExtended = false;
+    game.phaseEndsAt = game.now() + 90_000;
+
+    const beforeEnd = game.phaseEndsAt;
+    const beforeDur = game.phaseDuration;
+    const result = game.keepTalking(game.hostId);
+    assert.ok(result.ok, 'asking for the floor at the normal discussion length works');
+    assert.ok(
+      game.phaseEndsAt > beforeEnd,
+      `the clock actually moves (${beforeEnd} -> ${game.phaseEndsAt})`
+    );
+    assert.ok(game.phaseDuration > beforeDur, 'and the phase is longer than it was');
+    assert.ok(game.phaseExtended, 'the engine records that it was extended');
+
+    const view = game.viewFor(game.hostId);
+    assert.strictEqual(view.phaseExtended, true, 'the view says so, so the button goes away');
+    assert.ok(game.keepTalking(game.hostId).error, 'and it still cannot be stacked');
+    check('the clock really moves when the table asks for more time');
+  }
+
+  /*
+   * Late chatter nudges the clock so a sentence is not cut off. It used to
+   * pass its 45s argument as a ceiling on the *total* phase, which is above
+   * the normal 90s discussion, so the first message added a whole phase and
+   * every message after it added another twenty seconds — a chatty table
+   * could hold the discussion open indefinitely.
+   */
+  {
+    const game = new Game('TALK3', { now: () => 7_000_000 });
+    for (let i = 0; i < 5; i++) game.addPlayer({ name: `P${i}` });
+    for (const p of game.players.values()) p.connected = true;
+    game.start(game.hostId);
+    game.phase = 'discuss';
+    game.phaseDuration = 90;
+    game.phaseEndsAt = game.now() + 90_000;
+    game.phaseExtended = false;
+    game.discussExtendedMs = 0;
+
+    const human = [...game.players.values()].find((p) => !p.bot);
+    const startDuration = game.phaseDuration;
+    for (let i = 0; i < 8; i += 1) {
+      // stay in the "late" window so every message would want an extension
+      game.phaseEndsAt = Math.min(game.phaseEndsAt, game.now() + 5_000);
+      game.addChat(human.id, `one more thing, number ${i}`);
+    }
+    const grown = game.phaseDuration - startDuration;
+    assert.ok(grown > 0, 'a late sentence still buys a little time');
+    assert.ok(grown <= 45, `and the total stays within the 45s budget (grew ${grown}s)`);
+    check('late chatter cannot hold the discussion open indefinitely');
+  }
+
   // The seeded helper behind per-bot reasoning is reproducible.
   const rngA = makeRng(42);
   const rngB = makeRng(42);

@@ -372,6 +372,35 @@ function type(page, sel, value) {
     console.log('✓ the lobby browser lists open tables with four-letter codes');
     void rows;
 
+    /*
+     * A day-phase lookup that throws used to be one unguarded
+     * `roleGuide[role].name` away from a blank document — and a blank page
+     * during the day looks exactly like a dead connection. The guard is the
+     * `roleInfo` helper; run the real one out of the served bundle.
+     */
+    {
+      const appSource = await (await fetch(ORIGIN + '/app.js')).text();
+      const start = appSource.indexOf('const roleInfo =');
+      const end = appSource.indexOf('const esc =');
+      assert.ok(start > 0 && end > start, 'the bundle contains the role guard');
+      const mod = new (require('module'))();
+      mod._compile(appSource.slice(start, end) + '\nmodule.exports = { roleInfo };', 'guard.js');
+      const { roleInfo } = mod.exports;
+
+      const guide = { seer: { name: 'Seer', team: 'village' } };
+      assert.strictEqual(roleInfo(guide, 'seer').name, 'Seer', 'a known role resolves');
+      assert.strictEqual(
+        roleInfo(guide, 'necromancer').name,
+        'necromancer',
+        'an unknown role is named, not thrown'
+      );
+      assert.strictEqual(roleInfo(null, 'seer').name, 'seer', 'a missing guide does not throw');
+      assert.strictEqual(roleInfo(guide, null).name, 'Unknown', 'a missing role does not throw');
+      // The old expression, for contrast: this is what used to blank the page.
+      assert.throws(() => guide['necromancer'].name, 'the unguarded lookup really does throw');
+      console.log('✓ an unknown role in a day-phase view is named, not thrown');
+    }
+
     console.log('\nUI checks passed.');
   } catch (error) {
     console.error('\n✗ FAILED:', error.message);

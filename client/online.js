@@ -669,6 +669,8 @@
         }
         case 'game:keepTalking': {
           const result = game.keepTalking(seat);
+          // A granted extension is easy to miss: the clock jumps forward and
+          // nothing else changes, so everybody gets a fresh board on success.
           return result.error ? { ok: false, error: result.error } : { ok: true };
         }
         case 'game:skip': {
